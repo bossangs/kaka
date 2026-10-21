@@ -1,0 +1,162 @@
+"""Application runtime and stable service boundaries for the modular shop."""
+import base64, csv, hashlib, hmac, io, json, os, re, secrets, sqlite3, time
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+from cryptography.fernet import Fernet
+from flask import Response, g, jsonify, render_template, request, session
+from werkzeug.security import generate_password_hash, check_password_hash
+from .common import APIError, digest, email, password, text, truth, utc, number
+from . import payments
+
+class Runtime:
+    def __init__(self, app, root, admin_email, admin_password):
+        self.app, self.root = app, root
+        self.admin_email, self.admin_password = admin_email, admin_password
+        cipher = Fernet(base64.urlsafe_b64encode(hashlib.sha256(app.config['SECRET_KEY'].encode()).digest()))
+        self.encrypt = lambda value: cipher.encrypt(value.encode()).decode()
+        self.decrypt = lambda value: cipher.decrypt(value.encode()).decode()
+        self.namespace = {}
+        self._build_services()
+
+    def _build_services(self):
+        app = self.app
+        def db():
+            if 'db' not in g:
+                g.db = sqlite3.connect(app.config['DATABASE'], timeout=20, isolation_level=None)
+                g.db.row_factory = sqlite3.Row
+                g.db.execute('PRAGMA foreign_keys=ON'); g.db.execute('PRAGMA busy_timeout=20000')
+            return g.db
+        @app.teardown_appcontext
+        def close_db(_error):
+            connection = g.pop('db', None)
+            if connection is not None: connection.close()
+        @contextmanager
+        def transaction():
+            conn = db(); conn.execute('BEGIN IMMEDIATE')
+            try: yield conn; conn.execute('COMMIT')
+            except Exception: conn.execute('ROLLBACK'); raise
+        def fail(message, status=400): raise APIError(message, status)
+        def body():
+            value = request.get_json(silent=True)
+            if not isinstance(value, dict): fail('需要JSON对象')
+            return value
+        def success(**values): return jsonify(ok=True, **values)
+        def current(): return db().execute('SELECT * FROM users WHERE id=?', (session.get('uid', -1),)).fetchone()
+        def require_user():
+            user = current()
+            if user is None: fail('需要登录', 401)
+            return user
+        def require_admin():
+            user = require_user()
+            if user['role'] != 'admin': fail('需要管理员权限', 403)
+            return user
+        def user_view(row): return {key: row[key] for key in ('id','email','role','created_at')}
+        def shop_info():
+            settings = dict(db().execute('SELECT key,value FROM settings').fetchall())
+            return {'name': settings.get('name','星屿 STARHARBOR'), 'tagline': settings.get('tagline','让好用的数字服务，即刻抵达。'), 'currency':'CNY'}
+        def product_view(row):
+            value = dict(row)
+            if row['delivery_type'] == 'auto': value['stock'] = db().execute("SELECT count(*) FROM cards WHERE product_id=? AND status='available'", (row['id'],)).fetchone()[0]
+            value['active'] = bool(value['active']); return value
+        def order_view(row, reveal=False):
+            value = {key: row[key] for key in ('order_no','email','status','total_cents','currency','notes','created_at','expires_at','paid_at')}
+            value['items'] = [dict(item) for item in db().execute('SELECT product_id,name,quantity,unit_cents,delivery_type FROM order_items WHERE order_id=? ORDER BY id',(row['id'],))]
+            value['deliveries'] = []
+            if reveal and row['status'] in ('paid','fulfilled'):
+                value['deliveries'] = [dict(item) for item in db().execute('SELECT product_id,product_name,content_enc,delivery_type,created_at FROM deliveries WHERE order_id=? ORDER BY id',(row['id'],))]
+                for item in value['deliveries']:
+                    item['content'] = self.decrypt(item.pop('content_enc'))
+            key = db().execute('SELECT name FROM api_keys WHERE id=?', (row['api_key_id'],)).fetchone() if row['api_key_id'] else None
+            value['source'] = {'type': 'api', 'name': key['name']} if key else {'type': 'web', 'name': '商城前台'}
+            return value
+        def order_by_no(no):
+            row = db().execute('SELECT * FROM orders WHERE order_no=?', (no,)).fetchone()
+            if not row: fail('订单不存在', 404)
+            return row
+        def authorize_order(row):
+            key = getattr(g,'api_key',None)
+            if key is not None:
+                if row['api_key_id'] == key['id']: return
+                fail('无权访问该订单',403)
+            user, token = current(), request.headers.get('X-Order-Token','')
+            if user and (row['user_id']==user['id'] or user['role']=='admin'): return
+            if token and hmac.compare_digest(row['order_token_hash'],digest(token)): return
+            fail('无权访问该订单',403)
+        def rate_limit(name, maximum=12, seconds=300):
+            stamp=int(time.time()); bucket=digest(name+':'+str(request.remote_addr))
+            with transaction() as conn:
+                row=conn.execute('SELECT * FROM rate_limits WHERE bucket=?',(bucket,)).fetchone()
+                if row and row['reset_epoch']>stamp:
+                    if row['count']>=maximum: fail('操作过于频繁，请稍后再试',429)
+                    conn.execute('UPDATE rate_limits SET count=count+1 WHERE bucket=?',(bucket,))
+                else: conn.execute('INSERT OR REPLACE INTO rate_limits VALUES(?,?,?)',(bucket,1,stamp+seconds))
+                conn.execute('DELETE FROM rate_limits WHERE reset_epoch<?',(stamp-600,))
+        def release_inventory(conn,row,state):
+            conn.execute("UPDATE cards SET status='available',order_id=NULL WHERE order_id=? AND status='reserved'",(row['id'],))
+            for item in conn.execute("SELECT product_id,quantity FROM order_items WHERE order_id=? AND delivery_type='manual'",(row['id'],)).fetchall(): conn.execute('UPDATE products SET stock=stock+? WHERE id=?',(item['quantity'],item['product_id']))
+            conn.execute('UPDATE orders SET status=? WHERE id=?',(state,row['id']))
+        def expire_orders():
+            if not db().execute("SELECT 1 FROM orders WHERE status='pending' AND expires_at<=? LIMIT 1",(utc(),)).fetchone(): return
+            with transaction() as conn:
+                for row in conn.execute("SELECT * FROM orders WHERE status='pending' AND expires_at<=?",(utc(),)).fetchall(): release_inventory(conn,row,'expired')
+        def authenticate_api():
+            key_text=request.headers.get('X-Api-Key',''); timestamp=request.headers.get('X-Timestamp',''); nonce=request.headers.get('X-Nonce',''); signature=request.headers.get('X-Signature','')
+            if not timestamp.isdigit() or abs(int(time.time())-int(timestamp))>300 or not re.fullmatch(r'[A-Za-z0-9_-]{16,100}',nonce): fail('API签名时间窗或nonce不合法',401)
+            key=db().execute('SELECT * FROM api_keys WHERE key_hash=? AND active=1',(digest(key_text),)).fetchone()
+            if key is None: fail('API凭据无效',401)
+            canonical='\n'.join((request.method,request.path,timestamp,nonce,hashlib.sha256(request.get_data(cache=True)).hexdigest()))
+            expected=hmac.new(self.decrypt(key['secret_enc']).encode(),canonical.encode(),hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(expected,signature): fail('API签名无效',401)
+            with transaction() as conn:
+                try: conn.execute('INSERT INTO api_nonces VALUES(?,?,?)',(key['id'],nonce,int(time.time())))
+                except sqlite3.IntegrityError: fail('API请求重复，nonce已使用',409)
+                conn.execute('DELETE FROM api_nonces WHERE created_epoch<?',(int(time.time())-900,))
+            g.api_key=key
+        @app.errorhandler(APIError)
+        def api_error(error): return jsonify(ok=False,error=error.message),error.status
+        @app.errorhandler(413)
+        def oversized(_error): return jsonify(ok=False,error='请求体超过限制'),413
+        @app.errorhandler(sqlite3.IntegrityError)
+        def integrity(_error): return jsonify(ok=False,error='数据重复或关联记录不合法'),409
+        @app.before_request
+        def guard():
+            if request.path.startswith('/api/v1/'): authenticate_api()
+            elif request.method in ('POST','PUT','PATCH','DELETE') and request.path.startswith('/api/') and not request.path.startswith('/api/payments/notify/'):
+                sent,stored=request.headers.get('X-CSRF-Token',''),session.get('csrf','')
+                if not sent or not stored or not hmac.compare_digest(sent,stored): fail('CSRF令牌无效，请刷新页面',403)
+            if request.path.startswith('/api/') or request.path=='/': expire_orders()
+        @app.after_request
+        def security_headers(response):
+            response.headers.update({'X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Referrer-Policy':'strict-origin-when-cross-origin','Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"})
+            if request.path.startswith('/api/'): response.headers['Cache-Control']='no-store'
+            return response
+        self.namespace.update(globals())
+        self.namespace.update(locals())
+        self.namespace.update(encrypt=self.encrypt, decrypt=self.decrypt, datetime=datetime)
+
+    def init_database(self):
+        with self.app.app_context():
+            self.db().execute('PRAGMA journal_mode=WAL'); self.db().executescript((self.root/'shop/schema.sql').read_text())
+            if not self.db().execute("SELECT 1 FROM users WHERE role='admin'").fetchone(): self.db().execute('INSERT INTO users(email,password_hash,role,created_at) VALUES(?,?,?,?)',(self.admin_email,generate_password_hash(self.admin_password),'admin',utc()))
+            if self.app.config['DEMO_SEED'] and not self.db().execute('SELECT 1 FROM products').fetchone(): self.seed_demo()
+    def db(self): return self.namespace['db']()
+    def seed_demo(self):
+        with self.namespace['transaction']() as conn:
+            c1=conn.execute('INSERT INTO categories(name,slug,created_at) VALUES(?,?,?)',('数字工具','digital-tools',utc())).lastrowid; c2=conn.execute('INSERT INTO categories(name,slug,created_at) VALUES(?,?,?)',('人工服务','services',utc())).lastrowid
+            samples=[('星屿体验通行证','零元体验：完成结账后即时获取 TEST 卡密，完整体验自动交付流程。',0,'auto',c1,0,'#c4e8d8','免费体验'),('创作工具授权','演示商品：展示数字授权的购买与自动交付，不含真实软件授权。',2900,'auto',c1,0,'#d9e1ef','自动交付'),('云端配置协助','演示商品：付款后由管理员记录配置结果，体验人工服务订单。',6900,'manual',c2,25,'#ecdcc7','人工服务'),('站点启航咨询','零元体验：人工服务示例，结账后由后台填写交付内容。',0,'manual',c2,20,'#d6ddef','人工体验')]
+            for sample in samples:
+                pid=conn.execute('INSERT INTO products(name,description,price_cents,delivery_type,category_id,stock,accent,badge,created_at) VALUES(?,?,?,?,?,?,?,?,?)',sample+(utc(),)).lastrowid
+                if sample[3]=='auto':
+                    for index in range(12):
+                        code=f'TEST-STARHARBOR-{pid}-{index+1:03d}'; conn.execute('INSERT INTO cards(product_id,code_enc,code_hash,created_at) VALUES(?,?,?,?)',(pid,self.encrypt(code),digest(code),utc()))
+    def register_core(self):
+        db=self.namespace['db']; success=self.namespace['success']
+        @self.app.get('/health')
+        def health(): db().execute('SELECT 1'); return success(service='starharbor')
+        @self.app.get('/')
+        def home(): return render_template('index.html')
+        @self.app.get('/admin')
+        @self.app.get('/admin/')
+        def admin_page(): return render_template('admin.html')

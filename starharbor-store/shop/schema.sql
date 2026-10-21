@@ -1,0 +1,25 @@
+PRAGMA foreign_keys=ON;
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,email TEXT NOT NULL UNIQUE,password_hash TEXT NOT NULL,role TEXT NOT NULL DEFAULT 'user' CHECK(role IN ('user','admin')),created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS categories(id INTEGER PRIMARY KEY,name TEXT NOT NULL,slug TEXT NOT NULL UNIQUE,created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY,name TEXT NOT NULL,description TEXT NOT NULL DEFAULT '',price_cents INTEGER NOT NULL CHECK(price_cents>=0),delivery_type TEXT NOT NULL CHECK(delivery_type IN ('auto','manual')),category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,stock INTEGER NOT NULL DEFAULT 0 CHECK(stock>=0),accent TEXT NOT NULL DEFAULT '#dcebe6',badge TEXT NOT NULL DEFAULT '',active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS api_keys(id INTEGER PRIMARY KEY,name TEXT NOT NULL,key_hash TEXT NOT NULL UNIQUE,secret_enc TEXT NOT NULL,prefix TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 1,created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY,order_no TEXT NOT NULL UNIQUE,user_id INTEGER REFERENCES users(id),api_key_id INTEGER REFERENCES api_keys(id),email TEXT NOT NULL,lookup_hash TEXT,order_token_hash TEXT NOT NULL UNIQUE,status TEXT NOT NULL CHECK(status IN ('pending','paid','fulfilled','expired','cancelled')),total_cents INTEGER NOT NULL CHECK(total_cents>=0),currency TEXT NOT NULL DEFAULT 'CNY',notes TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL,expires_at TEXT NOT NULL,paid_at TEXT);
+CREATE TABLE IF NOT EXISTS cards(id INTEGER PRIMARY KEY,product_id INTEGER NOT NULL REFERENCES products(id),code_enc TEXT NOT NULL,code_hash TEXT NOT NULL UNIQUE,status TEXT NOT NULL DEFAULT 'available' CHECK(status IN ('available','reserved','delivered')),order_id INTEGER REFERENCES orders(id),created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS order_items(id INTEGER PRIMARY KEY,order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,product_id INTEGER NOT NULL REFERENCES products(id),name TEXT NOT NULL,quantity INTEGER NOT NULL CHECK(quantity>0),unit_cents INTEGER NOT NULL CHECK(unit_cents>=0),delivery_type TEXT NOT NULL,UNIQUE(order_id,product_id));
+CREATE TABLE IF NOT EXISTS deliveries(id INTEGER PRIMARY KEY,order_id INTEGER NOT NULL REFERENCES orders(id),product_id INTEGER NOT NULL REFERENCES products(id),product_name TEXT NOT NULL,content_enc TEXT NOT NULL,delivery_type TEXT NOT NULL,created_at TEXT NOT NULL,UNIQUE(order_id,product_id));
+CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY,order_id INTEGER NOT NULL REFERENCES orders(id),provider TEXT NOT NULL,payment_no TEXT NOT NULL UNIQUE,provider_order_id TEXT,amount_cents INTEGER NOT NULL CHECK(amount_cents>=0),currency TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',checkout_json TEXT,provider_transaction_id TEXT,created_at TEXT NOT NULL,UNIQUE(order_id,provider));
+CREATE TABLE IF NOT EXISTS payment_events(event_id TEXT PRIMARY KEY,payment_no TEXT NOT NULL,created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS api_nonces(api_key_id INTEGER NOT NULL REFERENCES api_keys(id),nonce TEXT NOT NULL,created_epoch INTEGER NOT NULL,PRIMARY KEY(api_key_id,nonce));
+CREATE TABLE IF NOT EXISTS api_idempotency(api_key_id INTEGER NOT NULL REFERENCES api_keys(id),idempotency_key TEXT NOT NULL,request_hash TEXT NOT NULL,order_id INTEGER NOT NULL REFERENCES orders(id),created_at TEXT NOT NULL,PRIMARY KEY(api_key_id,idempotency_key));
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS rate_limits(bucket TEXT PRIMARY KEY,count INTEGER NOT NULL,reset_epoch INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS audit_log(id INTEGER PRIMARY KEY,admin_id INTEGER,action TEXT NOT NULL,target TEXT NOT NULL,created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_products_active ON products(active,category_id);
+CREATE INDEX IF NOT EXISTS idx_cards_stock ON cards(product_id,status);
+CREATE INDEX IF NOT EXISTS idx_cards_order ON cards(order_id);
+CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id);
+CREATE INDEX IF NOT EXISTS idx_orders_api ON orders(api_key_id);
+CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status,expires_at);
+
+CREATE TABLE IF NOT EXISTS delivery_emails(id INTEGER PRIMARY KEY,delivery_id INTEGER NOT NULL UNIQUE REFERENCES deliveries(id),status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','sending','sent','failed')),attempts INTEGER NOT NULL DEFAULT 0,next_attempt INTEGER NOT NULL DEFAULT 0,lease_until INTEGER NOT NULL DEFAULT 0,message_id TEXT NOT NULL UNIQUE,last_error TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL,sent_at TEXT);
+CREATE INDEX IF NOT EXISTS idx_delivery_emails_due ON delivery_emails(status,next_attempt,lease_until);

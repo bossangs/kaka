@@ -1,0 +1,216 @@
+"""Feature route registration."""
+from flask import request, session, g, render_template, jsonify, Response
+from werkzeug.security import check_password_hash, generate_password_hash
+import csv, io, json, hashlib, hmac, os, re, secrets, sqlite3, time
+from datetime import datetime, timezone
+from .common import APIError, digest, email, number, password, text, truth, utc
+from . import payments
+
+def register(app, services):
+    db = services.namespace["db"]
+    transaction = services.namespace["transaction"]
+    fail = services.namespace["fail"]
+    body = services.namespace["body"]
+    success = services.namespace["success"]
+    current = services.namespace["current"]
+    require_user = services.namespace["require_user"]
+    require_admin = services.namespace["require_admin"]
+    user_view = services.namespace["user_view"]
+    shop_info = services.namespace["shop_info"]
+    product_view = services.namespace["product_view"]
+    order_view = services.namespace["order_view"]
+    order_by_no = services.namespace["order_by_no"]
+    authorize_order = services.namespace["authorize_order"]
+    rate_limit = services.namespace["rate_limit"]
+    release_inventory = services.namespace["release_inventory"]
+    expire_orders = services.namespace["expire_orders"]
+    authenticate_api = services.namespace["authenticate_api"]
+    encrypt = services.namespace["encrypt"]
+    decrypt = services.namespace["decrypt"]
+    payments = __import__("shop.payments", fromlist=["*"])
+    def audit(action, target):
+        user = current()
+        db().execute('INSERT INTO audit_log(admin_id,action,target,created_at) VALUES(?,?,?,?)', (user['id'] if user else None, action, str(target)[:120], utc()))
+
+    @app.get('/api/admin/dashboard')
+    def dashboard():
+        require_admin()
+        conn = db()
+        stats = {
+            'revenue_cents': conn.execute("SELECT coalesce(sum(total_cents),0) FROM orders WHERE status IN ('paid','fulfilled')").fetchone()[0],
+            'paid_orders': conn.execute("SELECT count(*) FROM orders WHERE status IN ('paid','fulfilled')").fetchone()[0],
+            'pending_orders': conn.execute("SELECT count(*) FROM orders WHERE status='pending'").fetchone()[0],
+            'products': conn.execute('SELECT count(*) FROM products WHERE active=1').fetchone()[0],
+            'available_cards': conn.execute("SELECT count(*) FROM cards WHERE status='available'").fetchone()[0],
+        }
+        all_products = [product_view(p) for p in conn.execute('SELECT * FROM products WHERE active=1')]
+        return success(stats=stats, recent_orders=[order_view(r) for r in conn.execute('SELECT * FROM orders ORDER BY id DESC LIMIT 8')], low_stock=[p for p in all_products if p['stock'] < 5])
+
+    @app.route('/api/admin/categories', methods=['GET', 'POST'])
+    @app.route('/api/admin/categories/<int:category_id>', methods=['PUT', 'DELETE'])
+    def admin_categories(category_id=None):
+        require_admin()
+        if request.method == 'GET': return list_categories()
+        if request.method == 'DELETE':
+            if db().execute('SELECT 1 FROM products WHERE category_id=?', (category_id,)).fetchone(): fail('分类仍有商品，请先调整分类', 409)
+            db().execute('DELETE FROM categories WHERE id=?', (category_id,)); audit('category.delete', category_id)
+            return success()
+        data = body(); name = text(data.get('name', ''), 80); slug = text(data.get('slug', ''), 80)
+        if not name or not re.fullmatch(r'[a-z0-9-]{1,80}', slug): fail('名称必填，slug只允许小写英文、数字和连字符')
+        if category_id:
+            if not db().execute('SELECT 1 FROM categories WHERE id=?', (category_id,)).fetchone(): fail('分类不存在', 404)
+            db().execute('UPDATE categories SET name=?,slug=? WHERE id=?', (name, slug, category_id))
+        else:
+            category_id = db().execute('INSERT INTO categories(name,slug,created_at) VALUES(?,?,?)', (name, slug, utc())).lastrowid
+        audit('category.save', category_id)
+        return success(category=dict(db().execute('SELECT * FROM categories WHERE id=?', (category_id,)).fetchone()))
+
+    @app.route('/api/admin/products', methods=['GET', 'POST'])
+    @app.route('/api/admin/products/<int:product_id>', methods=['PUT', 'DELETE'])
+    def admin_products(product_id=None):
+        require_admin()
+        if request.method == 'GET': return success(items=[product_view(row) for row in db().execute('SELECT * FROM products ORDER BY id DESC')])
+        with transaction() as conn:
+            old = conn.execute('SELECT * FROM products WHERE id=?', (product_id,)).fetchone() if product_id else None
+            if product_id and not old: fail('商品不存在', 404)
+            if request.method == 'DELETE':
+                conn.execute('UPDATE products SET active=0 WHERE id=?', (product_id,)); audit('product.deactivate', product_id)
+                return success()
+            data = body(); previous = dict(old) if old else {}
+            def val(key, default): return data.get(key, previous.get(key, default))
+            name = text(val('name', ''), 120); description = text(val('description', ''), 10000)
+            price = number(val('price_cents', 0)); kind = val('delivery_type', 'auto')
+            stock = number(val('stock', 0), 0, 1000000)
+            category_id = val('category_id', None) or None
+            if category_id is not None:
+                number(category_id, 1)
+                if not conn.execute('SELECT 1 FROM categories WHERE id=?', (category_id,)).fetchone(): fail('分类不存在')
+            accent = text(val('accent', '#dcebe6'), 16); badge = text(val('badge', ''), 40)
+            active = val('active', True)
+            if not isinstance(active, (bool, int)) or active not in (0, 1): fail('上架状态不合法')
+            if not name or kind not in ('auto', 'manual') or not re.fullmatch(r'#[a-fA-F0-9]{6}', accent): fail('名称、交付类型或颜色不合法')
+            if old and kind != old['delivery_type'] and (conn.execute('SELECT 1 FROM order_items WHERE product_id=?', (product_id,)).fetchone() or conn.execute('SELECT 1 FROM cards WHERE product_id=?', (product_id,)).fetchone()): fail('已有卡密或订单的商品不能改变交付类型', 409)
+            values = (name, description, price, kind, category_id, stock if kind == 'manual' else 0, accent, badge, int(active))
+            if product_id:
+                conn.execute('UPDATE products SET name=?,description=?,price_cents=?,delivery_type=?,category_id=?,stock=?,accent=?,badge=?,active=? WHERE id=?', values + (product_id,))
+            else:
+                product_id = conn.execute('INSERT INTO products(name,description,price_cents,delivery_type,category_id,stock,accent,badge,active,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)', values + (utc(),)).lastrowid
+            audit('product.save', product_id)
+        return success(product=product_view(db().execute('SELECT * FROM products WHERE id=?', (product_id,)).fetchone()))
+
+    @app.route('/api/admin/products/<int:product_id>/cards', methods=['GET', 'POST'])
+    def admin_cards(product_id):
+        require_admin()
+        product = db().execute('SELECT * FROM products WHERE id=?', (product_id,)).fetchone()
+        if not product or product['delivery_type'] != 'auto': fail('只有自动商品可导入卡密')
+        if request.method == 'GET': return success(counts={r['status']: r['n'] for r in db().execute('SELECT status,count(*) n FROM cards WHERE product_id=? GROUP BY status', (product_id,))})
+        codes = body().get('codes')
+        if not isinstance(codes, list) or not 1 <= len(codes) <= 1000: fail('每次导入1至1000条卡密')
+        cleaned = [text(code, 4096) for code in codes]
+        if any(not code for code in cleaned) or len(set(cleaned)) != len(cleaned): fail('卡密为空或本批有重复')
+        with transaction() as conn:
+            for code in cleaned:
+                conn.execute('INSERT INTO cards(product_id,code_enc,code_hash,created_at) VALUES(?,?,?,?)', (product_id, encrypt(code), digest(code), utc()))
+            audit('cards.import', f'{product_id}:{len(cleaned)}')
+        return success(imported=len(cleaned))
+
+    @app.get('/api/admin/orders')
+    def admin_orders():
+        require_admin(); status = request.args.get('status', '')
+        sql, args = 'SELECT * FROM orders', []
+        if status: sql += ' WHERE status=?'; args.append(status)
+        return success(items=[order_view(row, True) for row in db().execute(sql + ' ORDER BY id DESC LIMIT 500', args)])
+
+    @app.post('/api/admin/orders/<no>/fulfill')
+    def manual_fulfill(no):
+        require_admin(); content = text(body().get('content', ''), 20000)
+        if not content: fail('交付内容不能为空')
+        with transaction() as conn:
+            row = order_by_no(no)
+            if row['status'] != 'paid': fail('只有已支付待发货订单可手工交付', 409)
+            lines = conn.execute("SELECT * FROM order_items WHERE order_id=? AND delivery_type='manual'", (row['id'],)).fetchall()
+            if not lines: fail('没有待手工交付商品', 409)
+            for line in lines:
+                delivery_id = conn.execute('INSERT INTO deliveries(order_id,product_id,product_name,content_enc,delivery_type,created_at) VALUES(?,?,?,?,?,?)', (row['id'], line['product_id'], line['name'], encrypt(content), 'manual', utc())).lastrowid
+                from .mailer import enqueue
+                enqueue(conn, delivery_id)
+            conn.execute("UPDATE orders SET status='fulfilled' WHERE id=?", (row['id'],)); audit('order.fulfill', no)
+        return success(order=order_view(order_by_no(no), True))
+
+    @app.get('/api/admin/orders.csv')
+    def export_orders():
+        require_admin(); output = io.StringIO(); writer = csv.writer(output)
+        writer.writerow(['order_no', 'email', 'status', 'total_cents', 'currency', 'created_at'])
+        for row in db().execute('SELECT order_no,email,status,total_cents,currency,created_at FROM orders ORDER BY id DESC LIMIT 10000'):
+            writer.writerow([("'" + str(x)) if str(x).startswith(('=', '+', '-', '@', '\t', '\r')) else x for x in row])
+        response = Response('\ufeff' + output.getvalue(), mimetype='text/csv')
+        response.headers['Content-Disposition'] = 'attachment; filename=starharbor-orders.csv'
+        audit('orders.export', 'csv')
+        return response
+
+    @app.get('/api/admin/users')
+    def admin_users():
+        require_admin(); return success(items=[user_view(row) for row in db().execute('SELECT * FROM users ORDER BY id DESC LIMIT 500')])
+
+    @app.get('/api/admin/audit')
+    def audit_records():
+        require_admin(); return success(items=[dict(row) for row in db().execute('SELECT * FROM audit_log ORDER BY id DESC LIMIT 200')])
+
+    @app.get('/api/admin/delivery-emails')
+    def delivery_emails():
+        require_admin()
+        from .mailer import mail_status
+        rows = db().execute('SELECT e.id,e.delivery_id,e.status,e.attempts,e.next_attempt,e.last_error,e.created_at,e.sent_at,o.order_no,o.email,d.product_name,d.delivery_type FROM delivery_emails e JOIN deliveries d ON d.id=e.delivery_id JOIN orders o ON o.id=d.order_id ORDER BY e.id DESC LIMIT 200').fetchall()
+        counts = {r['status']: r['n'] for r in db().execute('SELECT status,count(*) n FROM delivery_emails GROUP BY status')}
+        return success(items=[dict(r) for r in rows], counts=counts, mail=mail_status())
+
+    @app.post('/api/admin/delivery-emails/<int:mail_id>/retry')
+    def retry_delivery_email(mail_id):
+        require_admin(); rate_limit('delivery-email-retry', 30)
+        from .mailer import mail_status
+        config = mail_status()
+        if not config['enabled'] or not config['configured']: fail('请先完成SMTP配置并启用邮件通知', 503)
+        with transaction() as conn:
+            row = conn.execute('SELECT status FROM delivery_emails WHERE id=?', (mail_id,)).fetchone()
+            if not row: fail('邮件任务不存在', 404)
+            if row['status'] != 'failed': fail('只有最终失败的邮件可以手动重试', 409)
+            conn.execute("UPDATE delivery_emails SET status='pending',attempts=0,next_attempt=0,lease_until=0,last_error='' WHERE id=?", (mail_id,))
+            audit('delivery-email.retry', mail_id)
+        return success()
+
+    @app.route('/api/admin/settings', methods=['GET', 'PUT'])
+    def settings():
+        require_admin()
+        if request.method == 'PUT':
+            data = body(); name, tagline = text(data.get('name', ''), 100), text(data.get('tagline', ''), 500)
+            if not name: fail('商店名称不能为空')
+            with transaction() as conn:
+                for key, value in [('name', name), ('tagline', tagline)]: conn.execute('INSERT OR REPLACE INTO settings VALUES(?,?)', (key, value))
+                audit('settings.save', 'shop')
+        from .mailer import mail_status
+        return success(shop=shop_info(), payments=payments.payment_status(), mail=mail_status())
+
+    @app.route('/api/admin/api-keys', methods=['GET', 'POST'])
+    @app.delete('/api/admin/api-keys/<int:key_id>')
+    def api_keys(key_id=None):
+        require_admin()
+        if request.method == 'GET': return success(items=[dict(row) for row in db().execute('SELECT id,name,prefix,active,created_at FROM api_keys ORDER BY id DESC')])
+        if request.method == 'DELETE':
+            db().execute('UPDATE api_keys SET active=0 WHERE id=?', (key_id,)); audit('api-key.revoke', key_id)
+            return success()
+        name = text(body().get('name', ''), 100)
+        if not name: fail('密钥名称必填')
+        api_key, secret = 'sk_' + secrets.token_urlsafe(24), secrets.token_urlsafe(40)
+        key_id = db().execute('INSERT INTO api_keys(name,key_hash,secret_enc,prefix,created_at) VALUES(?,?,?,?,?)', (name, digest(api_key), encrypt(secret), api_key[:11], utc())).lastrowid
+        audit('api-key.create', key_id)
+        return success(key_id=key_id, api_key=api_key, api_secret=secret)
+
+    @app.cli.command('reset-admin-password')
+    def reset_admin_password():
+        """Interactively reset bootstrap administrator; no password CLI argument."""
+        import click
+        new_password = click.prompt('新管理员密码', hide_input=True, confirmation_prompt=True)
+        try: new_password = password(new_password)
+        except APIError as exc: raise click.ClickException(exc.message)
+        db().execute('UPDATE users SET password_hash=? WHERE email=? AND role=?', (generate_password_hash(new_password), admin_email, 'admin'))
+        click.echo('管理员密码已重置。请妥善保管本机环境文件。')

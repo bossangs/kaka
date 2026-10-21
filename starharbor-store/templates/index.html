@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{ home_seo.title }}</title>
+<meta name="description" content="{{ home_seo.description }}">
+<meta name="robots" content="{{ home_seo.robots|default('noindex,nofollow') }}">
+<link rel="canonical" href="{{ home_seo.canonical }}">
+<meta property="og:title" content="{{ home_seo.title }}"><meta property="og:description" content="{{ home_seo.description }}"><meta property="og:type" content="website">
+<link rel="stylesheet" href="/static/store.css">
+</head>
+<body>
+<header class="site-header"><a class="brand" href="/"><span class="brand-mark" aria-hidden="true"></span><span><b>星屿</b><small>STARHARBOR</small></span></a><button class="mobile-nav-toggle" id="mobileNav" aria-label="打开导航" aria-expanded="false">☰</button><nav><a href="#catalog">探索商品</a><a href="#lookup">查单</a><a href="#account" id="accountLink">登录 / 注册</a></nav><button class="cart-button" id="cartOpen">购物车 <strong id="cartCount">0</strong></button></header>
+<main>
+<section class="hero"><div class="hero-copy"><p class="eyebrow">CURATED DIGITAL GOODS</p><h1>数字好物，<br><em>即刻拥有。</em></h1><p class="hero-lede">精选数字产品与专业服务，统一库存，清晰交付。</p><a class="button primary" href="#catalog">开始探索 <span>↘</span></a></div><div class="hero-orbit" aria-label="星屿抽象视觉"><i></i><b></b><span>SH / 01</span></div></section>
+<section class="signal"><div><b>01</b><span>即时交付</span></div><div><b>02</b><span>订单可追踪</span></div><div><b>03</b><span>人工支持</span></div></section>
+<section class="catalog" id="catalog"><div class="section-heading"><div><p class="eyebrow">THE COLLECTION</p><h2>精选商品</h2></div><div class="tools"><label class="search"><span>⌕</span><input id="searchInput" placeholder="搜索商品名称" autocomplete="off"></label><select id="categorySelect"><option value="">全部类别</option></select></div></div><div class="category-pills" id="categoryPills"></div><div class="product-grid" id="productGrid"><div class="loading">正在打捞商品…</div></div></section>
+<section class="lookup-panel" id="lookup"><div><p class="eyebrow">ORDER RADAR</p><h2>查询你的订单</h2><p>输入下单邮箱、订单号与查单密码，安全查看交付内容。</p></div><form id="lookupForm"><input name="order_no" required placeholder="订单号"><input name="email" type="email" required placeholder="下单邮箱"><input name="lookup_password" type="password" minlength="8" required placeholder="查单密码（至少 8 位）"><button class="button light">查询订单</button></form><div id="lookupResult" class="result"></div></section>
+<section class="account-panel" id="account"><div><p class="eyebrow">YOUR LOGBOOK</p><h2>我的订单</h2><p id="accountHint">登录后查看你的购买记录。</p></div><div id="accountOrders" class="orders-list"></div></section>
+</main>
+<aside class="drawer" id="cartDrawer" aria-hidden="true"><div class="drawer-head"><h2>购物车</h2><button id="cartClose" aria-label="关闭">×</button></div><div id="cartItems"></div><div class="cart-total"><span>合计</span><strong id="cartTotal">¥0.00</strong></div><button class="button primary full" id="checkoutOpen">去结账</button></aside><div class="scrim" id="scrim"></div>
+<dialog id="productDialog"><button class="dialog-close" data-close>×</button><div id="productDetail"></div></dialog>
+<dialog id="authDialog"><button class="dialog-close" data-close>×</button><div class="auth-tabs"><button class="active" data-auth="login">登录</button><button data-auth="register">注册</button></div><form id="authForm"><h2 id="authTitle">欢迎回来</h2><input name="email" type="email" required placeholder="邮箱"><input name="password" type="password" minlength="12" required placeholder="密码（12位以上，包含大小写字母和数字）"><button class="button primary full">继续</button></form></dialog>
+<dialog id="checkoutDialog"><button class="dialog-close" data-close>×</button><form id="checkoutForm"><p class="eyebrow">CHECKOUT</p><h2>确认订单</h2><input name="email" type="email" required placeholder="下单邮箱（用于查单）"><input name="lookup_password" type="password" minlength="8" required placeholder="查单密码（至少 8 位）"><textarea name="notes" placeholder="备注（可选）"></textarea><div id="paymentOptions" class="payment-options"></div><button class="button primary full">创建订单并支付</button></form><div id="checkoutResult" class="result"></div></dialog>
+<div id="toast" role="status" aria-live="polite"></div><footer><span>星屿 STARHARBOR</span><span>© 2026 · 数字商品 · 清晰交付</span></footer><script src="/static/store.js"></script></body></html>

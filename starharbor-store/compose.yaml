@@ -1,0 +1,67 @@
+name: starharbor
+services:
+  shop:
+    image: starharbor-store:local
+    build: .
+    restart: unless-stopped
+    init: true
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${HTTP_PORT:-8080}:8080"
+    env_file: .env
+    environment:
+      APP_SECRET_KEY: ${APP_SECRET_KEY:?请先运行 sh scripts/init.sh}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:?缺少首次管理员邮箱}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?缺少首次管理员密码}
+      DATABASE_PATH: /app/data/store.db
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://127.0.0.1:8080}
+      SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
+      DEMO_SEED: ${DEMO_SEED:-false}
+      TZ: Asia/Shanghai
+    volumes:
+      - shop-data:/app/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+  mailer:
+    image: starharbor-store:local
+    build: .
+    command: ["python", "-m", "shop.mail_worker"]
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+    env_file: .env
+    environment:
+      APP_SECRET_KEY: ${APP_SECRET_KEY:?请先运行 sh scripts/init.sh}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:?缺少首次管理员邮箱}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?缺少首次管理员密码}
+      DATABASE_PATH: /app/data/store.db
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://127.0.0.1:8080}
+      TZ: Asia/Shanghai
+    depends_on:
+      shop:
+        condition: service_healthy
+    volumes:
+      - shop-data:/app/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      disable: true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+volumes:
+  shop-data:
