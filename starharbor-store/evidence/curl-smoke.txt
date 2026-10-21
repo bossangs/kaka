@@ -1,2 +1,0 @@
-PASS cURL signed categories/catalog/create/idempotent retry/order query/free checkout/authorized delivery/site source
-PASS temporary cURL API key revoked; only zero-value local demo, no actual payment

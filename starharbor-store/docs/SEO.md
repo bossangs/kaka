@@ -6,7 +6,7 @@
 
 canonical 必须是同源本站路径（如 `/products/1`），拒绝 `//`、`/https://`、任意 scheme、fragment、反斜线及控制字符。站点设置的 `site_canonical` 与实体 canonical 使用同一校验；`home_meta()` 返回 `title`、`description`、`canonical` 和 `robots`。
 
-`SEO_INDEXING_ENABLED` 是全局生产安全开关；后台 `enabled` 是第二个 AND 条件，环境开关启用时后台默认启用。两者都启用才允许 index/follow，否则 `robots.txt` 和页面 meta 均禁止索引。正式环境设置 `SEO_INDEXING_ENABLED=true`，并将 `PUBLIC_BASE_URL` 填写为正式 HTTPS 站点地址。
+当前完整应用以数据库后台 `enabled` 设置控制是否索引，默认关闭；不要仅改 `.env` 的 `SEO_INDEXING_ENABLED` 判断实际状态。只有旧版独立模块兼容路径仍使用环境与数据库 AND 条件。将 `PUBLIC_BASE_URL` 填为正式 HTTPS 站点地址，开关以 `/seo-admin` 状态为准。
 
 ## 管理
 
@@ -20,7 +20,7 @@ canonical 必须是同源本站路径（如 `/products/1`），拒绝 `//`、`/h
 
 ## IndexNow
 
-`INDEXNOW_ENABLED` 是全局开关，数据库后台 `indexnow` 是第二个 AND 条件，后台不能绕过环境开关。另设置 `INDEXNOW_KEY`（8–128 位字母数字或连字符）和可选 `INDEXNOW_ENDPOINT`。端点严格限制为官方 HTTPS 地址。真实提交请求禁止重定向；非 2xx 或网络异常返回受控错误，不泄露 traceback。显式传入的 URL 列表必须非空且全部属于白名单，空/非法列表返回 400；默认仅预览公开首页、上架商品和有效分类。实际提交必须使用 `dry_run:false`、`confirm:SUBMIT`、公网 HTTPS，测试应 mock `requests.post`，不要联网。
+当前完整应用在 `/seo-admin` 保存 `indexnow`、验证密钥（8–128 位字母数字或连字符）和官方端点，默认关闭，验证密钥加密保存；不依赖 `.env` 的 `INDEXNOW_ENABLED` 放开后台。旧版独立模块才保留环境兼容路径。端点严格限制为官方 HTTPS 地址。真实提交请求禁止重定向；非 2xx 或网络异常返回受控错误，不泄露 traceback。显式传入的 URL 列表必须非空且全部属于白名单，空/非法列表返回 400；默认仅预览公开首页、上架商品和有效分类。实际提交必须使用 `dry_run:false`、`confirm:SUBMIT`、公网 HTTPS，测试应 mock `requests.post`，不要联网。
 
 ## 搜索引擎站点验证与提交
 

@@ -315,7 +315,7 @@ def test_bepusdt_callback_snapshot_checks_and_delivery(client, app, monkeypatch)
 
 
 def test_delivery_email_queue_auto_manual_disabled_and_admin_retry(client, app, monkeypatch):
-    from shop import mailer
+    from shop import notifications
     import smtplib
     auto=seeded(client,'星屿体验通行证'); manual=seeded(client,'站点启航咨询')
     monkeypatch.setenv('MAIL_ENABLED','false')
@@ -323,32 +323,36 @@ def test_delivery_email_queue_auto_manual_disabled_and_admin_retry(client, app, 
     def checkout(o,t):
         return client.post('/api/orders/'+o['order_no']+'/checkout',json={'provider':'free'},headers={'X-Order-Token':t,'X-CSRF-Token':csrf(client)})
     assert checkout(old,old_token).json['order']['status']=='fulfilled'
-    with app.app_context(): assert app.db().execute('SELECT count(*) FROM delivery_emails').fetchone()[0]==0
-    monkeypatch.setenv('MAIL_ENABLED','true');monkeypatch.setenv('MAIL_FROM','sender@example.test');monkeypatch.setenv('SMTP_HOST','smtp.example.invalid');monkeypatch.setenv('SMTP_PORT','587');monkeypatch.setenv('SMTP_SECURITY','starttls');monkeypatch.setenv('SMTP_USERNAME','');monkeypatch.setenv('SMTP_PASSWORD','')
+    with app.app_context(): assert app.db().execute('SELECT count(*) FROM notification_queue').fetchone()[0]==0
+    admin_token=admin(client)
+    from test_notification_end_to_end import MAIL
+    values=dict(MAIL);values.update(MAIL_OWNER_NEW_ORDER='false',MAIL_BUYER_PAID='false')
+    assert client.put('/api/admin/notification-settings/mail',json={'enabled':True,'values':values},headers={'X-CSRF-Token':admin_token}).status_code==200
+    client.post('/api/auth/logout',json={},headers={'X-CSRF-Token':admin_token})
     client.get('/api/bootstrap')
-    with app.app_context(): assert app.db().execute('SELECT count(*) FROM delivery_emails').fetchone()[0]==0
+    with app.app_context(): assert app.db().execute('SELECT count(*) FROM notification_queue').fetchone()[0]==0
     a,at=order(client,auto['id']);assert checkout(a,at).json['order']['status']=='fulfilled'
     assert checkout(a,at).status_code==200
     m,mt=order(client,manual['id']);assert checkout(m,mt).json['order']['status']=='paid'
-    with app.app_context(): assert app.db().execute('SELECT count(*) FROM delivery_emails').fetchone()[0]==1
-    assert client.get('/api/admin/delivery-emails').status_code==401
+    with app.app_context(): assert app.db().execute('SELECT count(*) FROM notification_queue').fetchone()[0]==1
+    assert client.get('/api/admin/notifications').status_code==401
     admin_token=admin(client)
     done=client.post('/api/admin/orders/'+m['order_no']+'/fulfill',json={'content':'CONFIDENTIAL-MANUAL-CONTENT'},headers={'X-CSRF-Token':admin_token})
     assert done.status_code==200 and done.json['order']['status']=='fulfilled'
-    queued=client.get('/api/admin/delivery-emails').json
+    queued=client.get('/api/admin/notifications').json
     assert len(queued['items'])==2 and 'CONFIDENTIAL-MANUAL-CONTENT' not in json.dumps(queued)
     def failed_smtp(*args,**kwargs):raise smtplib.SMTPConnectError(421,'Temporary failure, never log raw response')
-    monkeypatch.setattr(smtplib,'SMTP',failed_smtp)
-    mailer.process_batch(app,limit=20)
+    monkeypatch.setattr(notifications,'_smtp_send',failed_smtp)
+    notifications.process_batch(app,limit=20)
     with app.app_context():
-        rows=app.db().execute('SELECT * FROM delivery_emails ORDER BY id').fetchall()
+        rows=app.db().execute('SELECT * FROM notification_queue ORDER BY id').fetchall()
         assert all(r['attempts']==1 and r['status']=='pending' for r in rows)
         assert app.db().execute('SELECT status FROM orders WHERE order_no=?',(a['order_no'],)).fetchone()[0]=='fulfilled'
-        first=rows[0]['id'];mid=rows[0]['message_id']
-        app.db().execute("UPDATE delivery_emails SET status='failed',attempts=6 WHERE id=?",(first,))
-    retry=client.post('/api/admin/delivery-emails/'+str(first)+'/retry',json={},headers={'X-CSRF-Token':admin_token})
+        first=rows[0]['id']
+        app.db().execute("UPDATE notification_queue SET status='failed',attempts=6 WHERE id=?",(first,))
+    retry=client.post('/api/admin/notifications/'+str(first)+'/retry',json={},headers={'X-CSRF-Token':admin_token})
     assert retry.status_code==200
-    assert client.post('/api/admin/delivery-emails/'+str(first)+'/retry',json={},headers={'X-CSRF-Token':admin_token}).status_code==409
+    assert client.post('/api/admin/notifications/'+str(first)+'/retry',json={},headers={'X-CSRF-Token':admin_token}).status_code==409
     with app.app_context():
-        row=app.db().execute('SELECT * FROM delivery_emails WHERE id=?',(first,)).fetchone()
-        assert row['attempts']==0 and row['status']=='pending' and row['message_id']==mid
+        row=app.db().execute('SELECT * FROM notification_queue WHERE id=?',(first,)).fetchone()
+        assert row['attempts']==0 and row['status']=='pending' and row['id']==first

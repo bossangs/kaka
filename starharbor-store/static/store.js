@@ -24,9 +24,10 @@
     const data = await api('/api/bootstrap'); S.csrf=data.csrf_token; S.user=data.user; S.payments=data.payments || [];
     if (data.shop?.name) $('.brand b').textContent = data.shop.name;
     if (data.shop?.tagline) $('.hero-lede').textContent = data.shop.tagline;
-    $('#accountLink').textContent = S.user ? `${S.user.email} · 退出` : '登录 / 注册';
+    $('#accountLink').textContent = S.user ? `${S.user.email} · 退出` : '登录 / 注册'; if($('#walletPanel')) $('#walletPanel').classList.toggle('wallet-hidden', !S.user);
     $('#accountOrders').replaceChildren();
     if (S.user) await loadOrders();
+    window.dispatchEvent(new CustomEvent('starharbor:bootstrap-refresh', {detail:data}));
   }
   function renderCategories() {
     $('#categorySelect').replaceChildren(new Option('全部类别','')); $('#categoryPills').replaceChildren();
@@ -41,7 +42,7 @@
     const data = await api('/api/products?' + query); S.products=data.items || []; const grid=$('#productGrid'); grid.replaceChildren();
     if (!S.products.length) grid.append(element('p','loading','暂无商品。管理员可在后台添加商品和库存。'));
     S.products.forEach(product => {
-      const card=element('article','product-card'); const art=element('div','product-art'); art.style.setProperty('--product-accent',product.accent);
+      const card=element('article','product-card'); const art=element('div','product-art');
       const meta=element('div','product-meta'); meta.append(element('span','price',money(product.price_cents)),element('span','badge',product.badge || (product.delivery_type==='auto'?'自动交付':'人工服务')));
       const title=element('h3','',product.name); const stock=element('span',product.stock>0?'stock-label in-stock':'stock-label sold-out',product.stock>0?'有货 · '+product.stock:'暂时售罄'); card.append(art,title,element('p','',product.description),stock,meta);
       card.tabIndex=0; card.setAttribute('role','button'); card.setAttribute('aria-label','查看商品：'+product.name);
@@ -51,7 +52,7 @@
   async function showProduct(id) {
     try {
       const {product}=await api('/api/products/'+id); const box=$('#productDetail');box.replaceChildren();
-      const art=element('div','detail-art');art.style.setProperty('--product-accent',product.accent);
+      const art=element('div','detail-art');
       box.append(art,element('h2','',product.name),element('p','',product.description),element('p','',`${money(product.price_cents)} · ${product.delivery_type==='auto'?'付款后自动卡密':'付款后人工处理'} · 剩余 ${product.stock}`));
       const add=button(product.stock ? '加入购物车' : '暂时售罄',()=>{addCart(product);$('#productDialog').close();},'button primary full');add.disabled=!product.stock;box.append(add);
       const link=element('a','','商品详细介绍 / 分享链接');link.href='/products/'+id;box.append(link);open('#productDialog');
@@ -63,6 +64,7 @@
     else S.cart.push({product_id:product.id,name:product.name,price_cents:product.price_cents,quantity:1,stock:product.stock});
     renderCart();toast('已加入购物车');
   }
+  function clearPurchasedCart(){ S.cart=[]; renderCart(); sessionStorage.removeItem('starharbor_order_cart'); }
   function renderCart() {
     const list=$('#cartItems');list.replaceChildren();let total=0;
     S.cart.forEach((item,index)=>{
@@ -78,6 +80,7 @@
   }
   function paymentChoices(box,total) {
     box.replaceChildren();let checked=false;
+    if(S.user && total>0){ const label=element('label'); const radio=document.createElement('input'); radio.type='radio'; radio.name='provider'; radio.value='wallet'; radio.checked=true; checked=true; label.append(radio,` 余额支付（当前余额加载后校验）`); box.append(label); }
     S.payments.forEach(payment=>{
       const label=element('label');const radio=document.createElement('input');radio.type='radio';radio.name='provider';radio.value=payment.id;radio.disabled=!payment.enabled;
       if(payment.enabled && !checked && total>0){radio.checked=true;checked=true;}
@@ -115,6 +118,7 @@
     }catch(error){toast(error.message);}
   }
   async function pay(no,token,provider,box) {
+    if(provider==='wallet'){ const result=await post('/api/orders/'+encodeURIComponent(no)+'/wallet-pay',{}); box.replaceChildren(); if(result.order){ renderOrder(box,result.order,token,false); clearPurchasedCart(); closeCart(); await loadProducts(); await refreshBootstrap(); } return; }
     const result=await post('/api/orders/'+encodeURIComponent(no)+'/checkout',{provider},token);const checkout=result.checkout||{};
     box.replaceChildren();box.append(element('strong','',no));
     if(result.order && ['paid','fulfilled'].includes(result.order.status)){renderOrder(box,result.order,token,false);await loadProducts();return;}
@@ -149,7 +153,7 @@
       if(no && token){const result=await api('/api/orders/'+no,{headers:{'X-Order-Token':token}});if(result.order.status!=='pending'){no=null;token=null;}else order=result.order;}
       if(!no){const created=await post('/api/orders',payload);order=created.order;no=order.order_no;token=created.order_token;saveOrder(no,token);sessionStorage.setItem('starharbor_order_cart',fingerprint);}
       renderOrder(box,order,token);const provider=form.get('provider');
-      if(provider){await pay(no,token,provider,box);if(provider==='free'){S.cart=[];renderCart();sessionStorage.removeItem('starharbor_order_cart');closeCart();}}
+      if(provider){await pay(no,token,provider,box);if(provider==='free'){clearPurchasedCart();closeCart();}}
       else toast('待付款订单已创建，请保存订单号');
     }catch(error){toast(error.message);}finally{S.busy=false;}
   };

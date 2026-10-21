@@ -5,6 +5,8 @@
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
   const state = { csrf: '', user: null, page: 'dashboard', categories: [] };
   const money = cents => `¥${(Number(cents || 0) / 100).toFixed(2)}`;
+  const statusName = key => ({pending:'待处理',paid:'待发货',fulfilled:'已完成',expired:'已过期',cancelled:'已取消',approved:'已批准',rejected:'已拒绝',available:'可用',redeemed:'已兑换',revoked:'已禁用'}[key] || key || '—');
+  const kindName = key => ({recharge:'人工充值',card_redeem:'卡密兑换',payment:'钱包支付',order_payment:'订单支付',refund:'退款'}[key] || key || '—');
 
   function toast(message) {
     const el = $('#toast');
@@ -22,7 +24,7 @@
     }
     const response = await fetch(url, { credentials: 'same-origin', ...options, headers });
     const data = await response.json().catch(() => ({ ok: false, error: '服务返回异常' }));
-    if (!response.ok || data.ok === false) throw new Error(data.error || '请求失败');
+    if (!response.ok || data.ok === false) { const details = data.errors && typeof data.errors === 'object' ? Object.entries(data.errors).map(([key, value]) => `${key}：${Array.isArray(value) ? value.join('、') : value}`).join('；') : ''; throw new Error(details || data.error || data.message || '请求失败'); }
     return data;
   }
 
@@ -79,7 +81,7 @@
     const panel = document.createElement('div'); panel.className = 'panel'; const filters = document.createElement('div'); filters.className = 'filters';
     const select = document.createElement('select'); ['', 'pending', 'paid', 'fulfilled', 'expired', 'cancelled'].forEach(value => { const option = document.createElement('option'); option.value = value; option.textContent = value || '全部状态'; select.append(option); });
     const filterButton = actionButton('筛选', load, 'button'); filters.append(select, filterButton); panel.append(filters); const body = document.createElement('div'); panel.append(body); content.append(panel);
-    async function load() { const data = await api(`/api/admin/orders?status=${encodeURIComponent(select.value)}`); body.replaceChildren(table(['订单号', '来源网站', '邮箱', '状态', '金额', '创建时间', '操作'], (data.items || []).map(order => [order.order_no, order.source?.name || '商城前台', order.email, order.status, money(order.total_cents), order.created_at, actionButton('查看详情', () => showOrder(order))]))); }
+    async function load() { const data = await api(`/api/admin/orders?status=${encodeURIComponent(select.value)}`); body.replaceChildren(table(['订单号', '来源网站', '邮箱', '状态', '金额', '创建时间', '操作'], (data.items || []).map(order => [order.order_no, order.source?.name || '商城前台', order.email, statusName(order.status), money(order.total_cents), order.created_at, actionButton('查看详情', () => showOrder(order))]))); }
     await load();
   }
 
@@ -87,7 +89,7 @@
     const body = document.createElement('div'); const heading = document.createElement('h2'); heading.textContent = `订单 ${summary.order_no}`; body.append(heading);
     try {
       const data = await api(`/api/orders/${encodeURIComponent(summary.order_no)}`); const order = data.order || summary;
-      const meta = document.createElement('p'); meta.textContent = `${order.email} · ${order.status} · ${money(order.total_cents)} · 来源：${order.source?.name || '商城前台'}`; body.append(meta);
+      const meta = document.createElement('p'); meta.textContent = `${order.email} · ${statusName(order.status)} · ${money(order.total_cents)} · 来源：${order.source?.name || '商城前台'}`; body.append(meta);
       const itemTitle = document.createElement('h3'); itemTitle.textContent = '商品明细'; body.append(itemTitle);
       body.append(table(['商品', '数量', '单价'], (order.items || []).map(item => [item.name, item.quantity, money(item.unit_cents)])));
       const deliveryTitle = document.createElement('h3'); deliveryTitle.textContent = '交付内容'; body.append(deliveryTitle);
@@ -114,10 +116,10 @@
     field('name', '商品名称'); field('description', '描述'); field('price_cents', '价格（分）', 'number');
     const deliveryLabel = document.createElement('label'); deliveryLabel.textContent = '交付方式'; const delivery = document.createElement('select'); delivery.name = 'delivery_type'; [['auto', '自动交付'], ['manual', '人工交付']].forEach(([value, text]) => { const option = document.createElement('option'); option.value = value; option.textContent = text; delivery.append(option); }); delivery.value = product.delivery_type || 'auto'; deliveryLabel.append(delivery); form.append(deliveryLabel); fields.delivery_type = delivery;
     const categoryLabel = document.createElement('label'); categoryLabel.textContent = '商品类别'; const category = document.createElement('select'); category.name = 'category_id'; const blank = document.createElement('option'); blank.value = ''; blank.textContent = '未分类'; category.append(blank); state.categories.forEach(item => { const option = document.createElement('option'); option.value = item.id; option.textContent = item.name; category.append(option); }); category.value = product.category_id || ''; categoryLabel.append(category); form.append(categoryLabel); fields.category_id = category;
-    field('stock', '库存数量', 'number'); field('accent', '视觉色彩'); field('badge', '标签');
-    const activeLabel = document.createElement('label'); activeLabel.className = 'check'; const active = document.createElement('input'); active.type = 'checkbox'; active.name = 'active'; active.checked = product.active !== false; activeLabel.append(active, '在售'); form.append(activeLabel); fields.active = active;
+    field('stock', '库存数量', 'number'); field('badge', '展示标签（可选，如热门、推荐）');
+    const activeLabel = document.createElement('label'); activeLabel.className = 'check'; const active = document.createElement('input'); active.type = 'checkbox'; active.name = 'active'; active.checked = product.active !== false; const activeText = document.createElement('span'); activeText.textContent = '商品上架（勾选后前台可购买）'; activeLabel.append(active, activeText); form.append(activeLabel); fields.active = active;
     const submit = document.createElement('button'); submit.className = 'button'; submit.textContent = '保存'; form.append(submit);
-    form.onsubmit = async event => { event.preventDefault(); const payload = { name: fields.name.value, description: fields.description.value, price_cents: Number(fields.price_cents.value || 0), delivery_type: fields.delivery_type.value, category_id: fields.category_id.value ? Number(fields.category_id.value) : null, stock: Number(fields.stock.value || 0), accent: fields.accent.value, badge: fields.badge.value, active: fields.active.checked }; try { await api(product.id ? `/api/admin/products/${product.id}` : '/api/admin/products', { method: product.id ? 'PUT' : 'POST', body: JSON.stringify(payload) }); $('#modal').close(); toast('商品已保存'); products(); } catch (error) { toast(error.message); } };
+    form.onsubmit = async event => { event.preventDefault(); const payload = { name: fields.name.value, description: fields.description.value, price_cents: Number(fields.price_cents.value || 0), delivery_type: fields.delivery_type.value, category_id: fields.category_id.value ? Number(fields.category_id.value) : null, stock: Number(fields.stock.value || 0), badge: fields.badge.value, active: fields.active.checked }; if (product.id && product.accent) payload.accent = product.accent; try { await api(product.id ? `/api/admin/products/${product.id}` : '/api/admin/products', { method: product.id ? 'PUT' : 'POST', body: JSON.stringify(payload) }); $('#modal').close(); toast('商品已保存'); products(); } catch (error) { toast(error.message); } };
     $('#modalBody').replaceChildren(form); $('#modal').showModal();
   }
 
@@ -126,29 +128,151 @@
   function cardForm(product) { const form = document.createElement('form'); form.className = 'form'; const h = document.createElement('h2'); h.textContent = `导入卡密 · ${product.name}`; const textarea = document.createElement('textarea'); textarea.required = true; textarea.placeholder = '每行一条卡密'; const button = document.createElement('button'); button.className = 'button'; button.textContent = '导入'; form.append(h, textarea, button); form.onsubmit = async event => { event.preventDefault(); try { await api(`/api/admin/products/${product.id}/cards`, { method: 'POST', body: JSON.stringify({ codes: textarea.value.split(/\r?\n/).map(x => x.trim()).filter(Boolean) }) }); $('#modal').close(); toast('卡密导入成功'); } catch (error) { toast(error.message); } }; $('#modalBody').replaceChildren(form); $('#modal').showModal(); }
 
   async function categories() {
-    const content = shell('分类管理', 'TAXONOMY'); const panel = document.createElement('div'); panel.className = 'panel'; const form = document.createElement('form'); form.className = 'filters'; const name = document.createElement('input'); name.placeholder = '分类名称'; name.required = true; const slug = document.createElement('input'); slug.placeholder = 'slug'; slug.required = true; const save = document.createElement('button'); save.className = 'button'; save.textContent = '新增分类'; form.append(name, slug, save); panel.append(form); const list = document.createElement('div'); panel.append(list); content.append(panel);
+    const content = shell('分类管理', 'TAXONOMY'); const panel = document.createElement('div'); panel.className = 'panel';
+    const note=document.createElement('p');note.className='notice';note.textContent='支持新增、编辑和删除分类。有商品引用的分类不能删除（包括已下架商品），请先调整商品分类。';panel.append(note);
+    const form = document.createElement('form'); form.className = 'filters';
+    function categoryField(form,caption,key,value=''){const label=document.createElement('label');label.textContent=caption;const input=document.createElement('input');input.name=key;input.value=value;input.required=true;input.maxLength=80;if(key==='slug'){input.pattern='[a-z0-9-]+';input.placeholder='如 digital-tools';}label.append(input);form.append(label);return input;}
+    const name=categoryField(form,'分类名称','name');const slug=categoryField(form,'分类标识（小写英文、数字、连字符）','slug');const save = document.createElement('button'); save.className = 'button'; save.textContent = '新增分类'; form.append(save); panel.append(form); const list = document.createElement('div'); panel.append(list); content.append(panel);
     async function load() { const data = await api('/api/admin/categories'); list.replaceChildren(table(['ID', '名称', 'Slug', '操作'], (data.items || []).map(item => [item.id, item.name, item.slug, (() => { const wrap = document.createElement('div'); wrap.className = 'actions'; wrap.append(actionButton('编辑', () => editCategory(item)), actionButton('删除', () => deleteCategory(item), 'ghost danger')); return wrap; })()] ))); }
     form.onsubmit = async event => { event.preventDefault(); try { await api('/api/admin/categories', { method: 'POST', body: JSON.stringify({ name: name.value, slug: slug.value }) }); name.value = ''; slug.value = ''; await load(); } catch (error) { toast(error.message); } };
-    function editCategory(item) { const edit = document.createElement('form'); edit.className = 'form'; const h = document.createElement('h2'); h.textContent = '编辑分类'; const n = document.createElement('input'); n.value = item.name; n.required = true; const s = document.createElement('input'); s.value = item.slug; s.required = true; const b = document.createElement('button'); b.className = 'button'; b.textContent = '保存'; edit.append(h, n, s, b); edit.onsubmit = async event => { event.preventDefault(); try { await api(`/api/admin/categories/${item.id}`, { method: 'PUT', body: JSON.stringify({ name: n.value, slug: s.value }) }); $('#modal').close(); await load(); } catch (error) { toast(error.message); } }; $('#modalBody').replaceChildren(edit); $('#modal').showModal(); }
+    function editCategory(item) { const edit = document.createElement('form'); edit.className = 'form'; const h = document.createElement('h2'); h.textContent = '编辑分类';edit.append(h);const n=categoryField(edit,'分类名称','name',item.name);const s=categoryField(edit,'分类标识（小写英文、数字、连字符）','slug',item.slug);const b = document.createElement('button'); b.className = 'button'; b.textContent = '保存'; edit.append(b); edit.onsubmit = async event => { event.preventDefault(); try { await api(`/api/admin/categories/${item.id}`, { method: 'PUT', body: JSON.stringify({ name: n.value, slug: s.value }) }); $('#modal').close(); await load(); } catch (error) { toast(error.message); } }; $('#modalBody').replaceChildren(edit); $('#modal').showModal(); }
     async function deleteCategory(item) { if (!window.confirm(`删除分类“${item.name}”？`)) return; try { await api(`/api/admin/categories/${item.id}`, { method: 'DELETE', body: '{}' }); await load(); } catch (error) { toast(error.message); } }
     await load();
   }
 
   async function users() { const content = shell('用户列表', 'CUSTOMERS'); const panel = document.createElement('div'); panel.className = 'panel'; const data = await api('/api/admin/users'); panel.append(table(['ID', '邮箱', '角色', '注册时间'], (data.items || []).map(x => [x.id, x.email, x.role, x.created_at]))); content.append(panel); }
 
+  async function renderPaymentSettings(container) {
+    const data = await api('/api/admin/payment-settings');
+    container.replaceChildren();
+    (data.channels || []).forEach(channel => {
+      const card = document.createElement('section'); card.className = 'payment-card';
+      const head = document.createElement('div'); head.className = 'payment-card-head';
+      const heading = document.createElement('h3'); heading.textContent = channel.name || channel.id;
+      const status = document.createElement('span'); status.className = `tag ${channel.configured ? '' : 'warn'}`; status.textContent = channel.configured ? '配置完整' : '未配置完整';
+      head.append(heading, status); card.append(head);
+      const form = document.createElement('form'); form.className = 'form payment-form';
+      const fieldEls = new Map();
+      (channel.fields || []).forEach(field => {
+        const label = document.createElement('label'); label.className = 'payment-field';
+        const caption = document.createElement('span'); caption.className = 'field-label'; caption.textContent = `${field.label || field.key}${field.required ? ' · 必填' : ''}`; label.append(caption);
+        let input;
+        const isPem = field.type === 'textarea' || String(field.type || '').startsWith('pem') || /pem|private.?key|certificate|cert/i.test(field.key || '');
+        if (field.type === 'boolean') { input = document.createElement('select'); [['false', '关闭（正式环境）'], ['true', '开启（沙盒环境）']].forEach(([value, text]) => { const option = document.createElement('option'); option.value = value; option.textContent = text; input.append(option); }); input.value = 'false'; }
+        else if (isPem) { input = document.createElement('textarea'); input.rows = 5; input.spellcheck = false; input.placeholder = field.secret && field.configured ? '已保存，留空表示保留原值' : (field.help || ''); }
+        else { input = document.createElement('input'); input.type = field.secret ? 'password' : (['number', 'rate'].includes(field.type) ? 'number' : 'text'); input.placeholder = field.secret && field.configured ? '已保存，留空表示保留原值' : (field.help || ''); }
+        input.name = field.key; input.autocomplete = field.secret ? 'new-password' : 'off';
+        if (!field.secret && field.value != null) input.value = field.type === 'boolean' ? (field.value || 'false') : field.value;
+        if (input.type === 'number') input.step = 'any';
+        // Disabled channels may save incomplete drafts; the server enforces completeness on enable.
+        input.required = false;
+        label.append(input);
+        if (field.help) { const help = document.createElement('small'); help.className = 'field-help'; help.textContent = field.help; label.append(help); }
+        const clear = document.createElement('label'); clear.className = 'check clear-secret';
+        if (field.secret) { const checkbox = document.createElement('input'); checkbox.type = 'checkbox'; checkbox.name = `clear_${field.key}`; checkbox.disabled = !field.configured; const clearText = document.createElement('span'); clearText.textContent = '清除已保存秘密'; clear.append(checkbox, clearText); label.append(clear); checkbox.addEventListener('change', () => { input.disabled = checkbox.checked; if (checkbox.checked) input.value = ''; }); fieldEls.set(field.key, { field, input, checkbox }); } else fieldEls.set(field.key, { field, input, checkbox: null });
+        form.append(label);
+      });
+      const enabledLabel = document.createElement('label'); enabledLabel.className = 'check payment-enabled'; const enabled = document.createElement('input'); enabled.type = 'checkbox'; enabled.checked = channel.enabled === true; const enabledText = document.createElement('span'); enabledText.textContent = '启用此支付渠道'; enabledLabel.append(enabled, enabledText); form.append(enabledLabel);
+      const feedback = document.createElement('div'); feedback.className = 'form-error'; feedback.hidden = true;
+      const save = document.createElement('button'); save.type = 'submit'; save.className = 'button'; save.textContent = '保存渠道设置'; form.append(feedback, save);
+      form.onsubmit = async event => { event.preventDefault(); if (save.disabled) return; save.disabled = true; feedback.hidden = true; feedback.textContent = '';
+        const values = {}; const clear_secrets = [];
+        (channel.fields || []).forEach(field => { const item = fieldEls.get(field.key); if (!item) return; if (field.secret) { if (item.checkbox.checked) clear_secrets.push(field.key); else if (item.input.value !== '') values[field.key] = item.input.value; } else values[field.key] = item.input.value; });
+        try { const result = await api(`/api/admin/payment-settings/${encodeURIComponent(channel.id)}`, { method: 'PUT', body: JSON.stringify({ enabled: enabled.checked, values, clear_secrets }) });
+          fieldEls.forEach(item => { item.input.value = ''; if (item.checkbox) { item.checkbox.checked = false; item.input.disabled = false; } });
+          save.disabled = false; toast(result.message || '支付渠道设置已保存'); await renderPaymentSettings(container);
+        } catch (error) { save.disabled = false; feedback.hidden = false; feedback.textContent = error.message; }
+      };
+      card.append(form); container.append(card);
+    });
+    if (!(data.channels || []).length) { const empty = document.createElement('p'); empty.textContent = '暂无可配置的支付渠道。'; container.append(empty); }
+  }
+
+  async function renderNotificationSettings(container) {
+    const data = await api('/api/admin/notification-settings');
+    container.replaceChildren();
+    const groups = data.groups || [];
+    groups.forEach(group => {
+      const card = document.createElement('section'); card.className = 'payment-card notification-card';
+      const head = document.createElement('div'); head.className = 'payment-card-head';
+      const heading = document.createElement('h3'); heading.textContent = group.name || group.id;
+      const status = document.createElement('span'); status.className = `tag ${group.configured ? '' : 'warn'}`; status.textContent = group.configured ? '配置完整' : (group.missing?.length ? `缺少 ${group.missing.length} 项` : '未配置完整');
+      head.append(heading, status); card.append(head);
+      const form = document.createElement('form'); form.className = 'form payment-form notification-form';
+      const fieldEls = new Map();
+      (group.fields || []).forEach(field => {
+        const label = document.createElement('label'); label.className = 'payment-field';
+        const caption = document.createElement('span'); caption.className = 'field-label'; caption.textContent = `${field.label || field.key}${field.required ? ' · 必填' : ''}`; label.append(caption);
+        let input;
+        const type = String(field.type || 'string').toLowerCase();
+        if (type === 'boolean') {
+          input = document.createElement('select');
+          [['false', '关闭'], ['true', '开启']].forEach(([value, text]) => { const option = document.createElement('option'); option.value = value; option.textContent = text; input.append(option); });
+          input.value = String(field.value ?? 'false').toLowerCase() === 'true' ? 'true' : 'false';
+        } else if (type === 'enum' || field.key === 'SMTP_SECURITY') {
+          input = document.createElement('select');
+          const options = field.key === 'SMTP_SECURITY' ? [['starttls', 'STARTTLS'], ['ssl', 'SSL']] : (field.options || field.values || []).map(option => Array.isArray(option) ? option : [option.key ?? option.value, option.label ?? option.name ?? option.key ?? option.value]);
+          options.forEach(([value, text]) => { if (value == null) return; const option = document.createElement('option'); option.value = String(value); option.textContent = String(text ?? value); input.append(option); });
+          if (field.value) input.value = String(field.value);
+        } else {
+          input = document.createElement('input'); input.type = field.secret ? 'password' : (['number','port','timeout'].includes(type) ? 'number' : (type === 'email' ? 'email' : 'text'));
+          if (!field.secret && field.value != null) input.value = String(field.value);
+          if (input.type === 'number') input.step = 'any';
+        }
+        input.name = field.key; input.autocomplete = field.secret ? 'new-password' : 'off'; input.required = false;
+        if (field.secret) input.placeholder = field.configured ? '已保存，留空表示保留原值' : (field.help || '');
+        else if (field.help && !input.value) input.placeholder = field.help;
+        label.append(input);
+        if (field.help) { const help = document.createElement('small'); help.className = 'field-help'; help.textContent = field.help; label.append(help); }
+        let checkbox = null;
+        if (field.secret) {
+          const clear = document.createElement('label'); clear.className = 'check clear-secret'; checkbox = document.createElement('input'); checkbox.type = 'checkbox'; checkbox.name = `clear_${field.key}`; checkbox.disabled = !field.configured; const clearText = document.createElement('span'); clearText.textContent = '清除已保存秘密'; clear.append(checkbox, clearText); label.append(clear);
+          checkbox.addEventListener('change', () => { input.disabled = checkbox.checked; if (checkbox.checked) input.value = ''; });
+        }
+        fieldEls.set(field.key, { field, input, checkbox }); form.append(label);
+      });
+      const enabledLabel = document.createElement('label'); enabledLabel.className = 'check payment-enabled'; const enabled = document.createElement('input'); enabled.type = 'checkbox'; enabled.checked = group.enabled === true; const enabledText = document.createElement('span'); enabledText.textContent = '启用此通知组'; enabledLabel.append(enabled, enabledText); form.append(enabledLabel);
+      const feedback = document.createElement('div'); feedback.className = 'form-error'; feedback.hidden = true;
+      const save = document.createElement('button'); save.type = 'submit'; save.className = 'button'; save.textContent = '保存通知设置'; form.append(feedback, save);
+      form.onsubmit = async event => { event.preventDefault(); if (save.disabled) return; save.disabled = true; feedback.hidden = true; feedback.textContent = ''; const values = {}; const clear_secrets = [];
+        (group.fields || []).forEach(field => { const item = fieldEls.get(field.key); if (!item) return; if (field.secret) { if (item.checkbox?.checked) clear_secrets.push(field.key); else if (item.input.value !== '') values[field.key] = item.input.value; } else values[field.key] = String(item.input.value ?? ''); });
+        try { const result = await api(`/api/admin/notification-settings/${encodeURIComponent(group.id)}`, { method: 'PUT', body: JSON.stringify({ enabled: enabled.checked, values, clear_secrets }) }); toast(result.message || '通知设置已保存'); await renderNotificationSettings(container); }
+        catch (error) { save.disabled = false; feedback.hidden = false; feedback.textContent = error.message; }
+      };
+      card.append(form); container.append(card);
+    });
+    if (!groups.length) { const empty = document.createElement('p'); empty.textContent = '暂无可配置的通知组。'; container.append(empty); }
+  }
+
   async function settings() {
     const content = shell('设置与密钥', 'CONFIGURATION'); const data = await api('/api/admin/settings'); const panel = document.createElement('div'); panel.className = 'panel'; const title = document.createElement('h2'); title.textContent = '商店信息'; const form = document.createElement('form'); form.className = 'form'; const name = document.createElement('input'); name.name = 'name'; name.value = data.shop?.name || ''; const tagline = document.createElement('input'); tagline.name = 'tagline'; tagline.value = data.shop?.tagline || ''; const button = document.createElement('button'); button.className = 'button'; button.textContent = '保存商店信息'; form.append(name, tagline, button); form.onsubmit = async event => { event.preventDefault(); try { await api('/api/admin/settings', { method: 'PUT', body: JSON.stringify({ name: name.value, tagline: tagline.value }) }); toast('设置已保存'); } catch (error) { toast(error.message); } }; panel.append(title, form);
-    (data.payments || []).forEach(payment => { const p = document.createElement('p'); p.textContent = `${payment.name}：${payment.enabled ? '已启用' : '未启用'}${payment.configured ? '' : ' · 缺少商户配置'}`; panel.append(p); });
-    const mailTitle = document.createElement('h2'); mailTitle.textContent = '买家发货邮件';
+    const paymentTitle = document.createElement('h2'); paymentTitle.textContent = '支付渠道管理'; panel.append(paymentTitle);
+    const paymentIntro = document.createElement('p'); paymentIntro.className = 'notice'; paymentIntro.textContent = '后台保存立即生效，无需修改 .env 或重启。配置渠道需要对应商户资料；上线前请完成支付联调。本页不提供测试支付，也不会调用外部支付。未配置完整的渠道不能启用。'; panel.append(paymentIntro);
+    const paymentList = document.createElement('div'); paymentList.className = 'payment-list'; panel.append(paymentList);
+    try { await renderPaymentSettings(paymentList); } catch (error) { const errorBox = document.createElement('p'); errorBox.className = 'form-error'; errorBox.textContent = `支付配置加载失败：${error.message}`; paymentList.append(errorBox); }
+    const notificationTitle = document.createElement('h2'); notificationTitle.textContent = '邮件与 Telegram 通知';
+    const notificationHelp = document.createElement('p'); notificationHelp.className = 'notice'; notificationHelp.textContent = '保存与校验不会发送真实邮件或 Telegram 消息；本页没有测试发送按钮。所有通知组和事件开关默认关闭，事件开关彼此独立。秘密字段留空会保留已保存值，勾选清除后才会删除。';
+    const notificationList = document.createElement('div'); notificationList.className = 'payment-list notification-list'; panel.append(notificationTitle, notificationHelp, notificationList);
+    try { await renderNotificationSettings(notificationList); } catch (error) { const errorBox = document.createElement('p'); errorBox.className = 'form-error'; errorBox.textContent = `通知配置加载失败：${error.message}`; notificationList.append(errorBox); }
+    panel.append(actionButton('查看全部通知记录', showNotificationLog, 'button mint'));
+    const mailTitle = document.createElement('h2'); mailTitle.textContent = '旧版发货邮件记录（只读）';
     const mailInfo = document.createElement('p'); mailInfo.textContent = `${data.mail?.enabled ? '已启用' : '未启用'} · ${data.mail?.configured ? 'SMTP配置完整' : 'SMTP未配置或不合法'} · ${data.mail?.include_delivery ? '包含交付内容' : '仅通知，买家凭原密码查单'}`;
-    const mailHelp = document.createElement('p'); mailHelp.className = 'notice'; mailHelp.textContent = '自动卡密与手工发货后异步通知下单邮箱；邮件失败不撤销发货。SMTP凭据只在服务器环境变量中设置，启用前请阅读 docs/EMAIL.md。SMTP接受不等于已进入收件箱。';
-    panel.append(mailTitle, mailInfo, mailHelp, actionButton('查看发货邮件记录', showDeliveryEmails, 'button mint'));
+    const mailHelp = document.createElement('p'); mailHelp.className = 'notice'; mailHelp.textContent = '这里只保留旧版历史记录，不补发旧任务。新的邮件与 Telegram 任务请查看上方全部通知记录；通知失败不撤销订单或发货。';
+    panel.append(mailTitle, mailInfo, mailHelp, actionButton('查看旧版邮件记录', showDeliveryEmails, 'button mint'));
     const keyTitle = document.createElement('h2'); keyTitle.textContent = 'API Keys'; panel.append(keyTitle); const keys = await api('/api/admin/api-keys'); panel.append(table(['名称', '前缀', '状态', '创建时间', '操作'], (keys.items || []).map(key => [key.name, key.prefix, key.active ? 'active' : 'revoked', key.created_at, key.active ? actionButton('撤销', async () => { try { await api(`/api/admin/api-keys/${key.id}`, { method: 'DELETE', body: '{}' }); toast('密钥已撤销'); settings(); } catch (error) { toast(error.message); } }, 'ghost danger') : '—'])));
     const keyForm = document.createElement('form'); keyForm.className = 'filters'; const input = document.createElement('input'); input.required = true; input.placeholder = '新 Key 名称'; const create = document.createElement('button'); create.className = 'button'; create.textContent = '生成密钥'; keyForm.append(input, create); keyForm.onsubmit = async event => { event.preventDefault(); try { const result = await api('/api/admin/api-keys', { method: 'POST', body: JSON.stringify({ name: input.value }) }); const output = document.createElement('div'); output.className = 'key-once'; output.textContent = `API Key（仅此显示）：${result.api_key}\nAPI Secret（仅此显示）：${result.api_secret}`; panel.append(output); input.value = ''; toast('请立即保存密钥'); } catch (error) { toast(error.message); } }; panel.append(keyForm); content.append(panel);
   }
 
+  async function showNotificationLog() {
+    const box=document.createElement('div'); const heading=document.createElement('h2'); heading.textContent='邮件与 Telegram 通知记录';
+    const note=document.createElement('p'); note.className='notice'; note.textContent='仅显示事件、状态和错误类别，不显示密钥或消息内容。关闭后未发送任务暂缓；重新开启会继续发送，最多尝试6次。SMTP接受或Telegram API成功不代表用户已阅读。';
+    const list=document.createElement('div');
+    async function load(){const data=await api('/api/admin/notifications');list.replaceChildren();list.append((data.items||[]).length?table(['订单号','渠道','事件','状态','尝试次数','错误类别','操作'],data.items.map(item=>[item.order_no||'—',item.channel,item.event_key,item.status,item.attempts,item.last_error||'—',item.status==='failed'?actionButton('重试通知',async()=>{try{await api(`/api/admin/notifications/${item.id}/retry`,{method:'POST',body:'{}'});toast('已重新入队，不会重复发货');await load();}catch(error){toast(error.message);}}):'—'])):Object.assign(document.createElement('p'),{textContent:'暂无通知任务。开关关闭时不会补发历史事件。'}));}
+    box.append(heading,note,actionButton('刷新记录',()=>load().catch(error=>toast(error.message))),list);$('#modalBody').replaceChildren(box);$('#modal').showModal();try{await load();}catch(error){toast(error.message);}
+  }
+
   async function showDeliveryEmails() {
-    const box = document.createElement('div'); const heading = document.createElement('h2'); heading.textContent = '发货邮件记录';
+    const box = document.createElement('div'); const heading = document.createElement('h2'); heading.textContent = '旧版发货邮件记录（只读）';
     const info = document.createElement('p'); info.className = 'notice'; const list = document.createElement('div');
     const states = {pending:'等待发送',sending:'发送中',sent:'SMTP已接受',failed:'最终失败'};
     async function load() {
@@ -156,7 +280,7 @@
       info.textContent = `待发 ${data.counts.pending || 0} · 发送中 ${data.counts.sending || 0} · SMTP已接受 ${data.counts.sent || 0} · 失败 ${data.counts.failed || 0}。最近200条，每条实际交付对应一条通知。`;
       list.replaceChildren((data.items || []).length ? table(['订单号','商品','买家邮箱','状态','尝试次数','错误类别','操作'],data.items.map(item=>{
         let action = '—';
-        if(item.status==='failed') { action=actionButton('重新入队',async()=>{try{await api(`/api/admin/delivery-emails/${item.id}/retry`,{method:'POST',body:'{}'});toast('已重新入队，不会重复发货');await load();}catch(error){toast(error.message);}}); action.disabled=!data.mail.enabled || !data.mail.configured; }
+        if(item.status==='failed') action='历史任务，不再补发';
         return [item.order_no,item.product_name,item.email,states[item.status] || item.status,item.attempts,item.last_error || '—',action];
       })) : Object.assign(document.createElement('p'),{textContent:'暂无邮件任务。启用后，仅新的实际发货入队，不自动补发历史订单。'}));
     }
@@ -165,13 +289,28 @@
     try{await load();}catch(error){toast(error.message);}
   }
 
-  const pages = { dashboard, orders, products, categories, settings, users };
-  async function go(page) { state.page = page; $('#pageTitle').textContent = { dashboard: '概览 Overview', orders: '订单 Orders', products: '商品 Products', categories: '分类 Categories', settings: '设置 Settings', users: '用户 Users' }[page]; $$('.nav').forEach(button => button.classList.toggle('active', button.dataset.page === page)); try { await pages[page](); } catch (error) { toast(error.message); } }
+  async function wallet() {
+    const content = shell('余额充值', 'WALLET OPERATIONS');
+    const data = await api('/api/admin/wallet');
+    const intro=document.createElement('p'); intro.className='notice'; intro.textContent='充值申请只有在人工核对并明确确认款项已到账后才能批准；批准操作需要二次确认。卡密只在生成成功时显示一次，请安全保存。'; content.append(intro);
+    const makeForm=document.createElement('form'); makeForm.className='form wallet-admin-form'; const amount=document.createElement('input'); amount.type='number';amount.min='1';amount.required=true;amount.placeholder='卡密面额（分）'; const count=document.createElement('input');count.type='number';count.min='1';count.max='500';count.value='1';count.required=true;count.placeholder='生成数量'; const label=document.createElement('input');label.placeholder='标签（可选）'; const expires=document.createElement('input');expires.type='datetime-local'; const go=document.createElement('button');go.className='button';go.textContent='生成卡密'; makeForm.append(amount,count,label,expires,go); const output=document.createElement('div'); makeForm.onsubmit=async e=>{e.preventDefault();if(go.disabled)return;go.disabled=true;try{const d=await api('/api/admin/wallet/cards',{method:'POST',body:JSON.stringify({amount_cents:Number(amount.value),count:Number(count.value),label:label.value,expires_at:expires.value?new Date(expires.value).toISOString():null})}); const codes=(d.codes||[]).join('\n'); output.className='key-once';output.textContent=`卡密仅显示这一次，请立即复制或下载并安全保存，关闭页面后无法找回。\n${codes}`; const copy=actionButton('复制卡密',async()=>{await navigator.clipboard.writeText(codes);toast('已复制，请妥善保存');},'button mint'); const down=actionButton('下载卡密',()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([codes],{type:'text/plain'}));a.download='wallet-codes.txt';a.click();URL.revokeObjectURL(a.href);},'button mint'); output.append(document.createElement('br'),copy,down);toast('卡密已生成，仅本次显示');const latest=await api('/api/admin/wallet');renderCards(latest.cards||[]);}catch(x){toast(x.message);}finally{go.disabled=false;}}; content.append(panelTitle('生成余额卡密'),makeForm,output);
+    const usersPanel=document.createElement('div');usersPanel.className='panel';usersPanel.append(panelTitle('余额用户'));usersPanel.append(table(['ID','邮箱','余额'],(data.users||[]).map(x=>[x.id,x.email,money(x.balance_cents)])));content.append(usersPanel);
+    const reqPanel=document.createElement('div');reqPanel.className='panel';reqPanel.append(panelTitle('充值申请审核'));reqPanel.append(table(['申请号','邮箱','金额','状态','时间','操作'],(data.recharges||[]).map(x=>{let act='—';if(x.status==='pending'){const wrap=document.createElement('div');wrap.className='actions';wrap.append(actionButton('批准',()=>approveRecharge(x),'button'),actionButton('拒绝',()=>rejectRecharge(x),'ghost danger'));act=wrap;}return [x.recharge_no||x.id,x.email,money(x.amount_cents),statusName(x.status),x.created_at,act];})));content.append(reqPanel);
+    const cardPanel=document.createElement('div');cardPanel.className='panel';function renderCards(cards){cardPanel.replaceChildren(panelTitle('卡密列表'));cardPanel.append(table(['ID','批次','标签','面额','状态','到期','兑换人','操作'],cards.map(x=>[x.id,x.batch_no,x.label||'—',money(x.amount_cents),statusName(x.status),x.expires_at||'—',x.redeemed_by||'—',x.status==='available'?actionButton('禁用',async()=>{if(!confirm('确认禁用此卡密？'))return;try{await api(`/api/admin/wallet/cards/${x.id}/revoke`,{method:'POST',body:'{}'});toast('卡密已禁用');const latest=await api('/api/admin/wallet');renderCards(latest.cards||[]);}catch(e){toast(e.message);}}):'—'])));}renderCards(data.cards||[]);content.append(cardPanel);
+    const ledgerPanel=document.createElement('div');ledgerPanel.className='panel';ledgerPanel.append(panelTitle('余额账本'));ledgerPanel.append(table(['邮箱','类型','变动','余额后','引用','时间'],(data.ledger||[]).map(x=>[x.email,kindName(x.kind),money(x.amount_cents),money(x.balance_after_cents),x.reference||'—',x.created_at])));content.append(ledgerPanel);
+    function panelTitle(t){const h=document.createElement('h2');h.textContent=t;return h;}
+    async function approveRecharge(x){const note=prompt('核款备注（可选）','');if(note===null)return;if(!confirm('请确认已核对并确认款项已到账，再批准此申请。确定继续？'))return;try{await api(`/api/admin/wallet/recharges/${x.id}/approve`,{method:'POST',body:JSON.stringify({note,confirmed:true})});toast('充值申请已批准');wallet();}catch(e){toast(`批准失败：${e.message}`);}}
+    async function rejectRecharge(x){const note=prompt('拒绝原因（可选）','');if(note===null)return;if(!confirm('确定拒绝此充值申请？'))return;try{await api(`/api/admin/wallet/recharges/${x.id}/reject`,{method:'POST',body:JSON.stringify({note})});toast('申请已拒绝');wallet();}catch(e){toast(`拒绝失败：${e.message}`);}}
+  }
+
+  async function externalSites() { const content = shell('外部站点', 'EXTERNAL CONNECTIONS'); if (window.ExternalSites?.render) await window.ExternalSites.render(content, api); else { content.textContent = '外部站点模块载入中…'; await new Promise(resolve => setTimeout(resolve, 0)); if (window.ExternalSites?.render) await window.ExternalSites.render(content, api); } }
+  const pages = { dashboard, orders, products, categories, settings, users, wallet, externalSites };
+  async function go(page) { state.page = page; $('.side').classList.remove('open'); location.hash = page; $('#pageTitle').textContent = { dashboard: '概览 Overview', orders: '订单 Orders', products: '商品 Products', categories: '分类 Categories', settings: '设置 Settings', users: '用户 Users', wallet: '余额充值 Wallet', externalSites: '外部站点 External Sites' }[page]; $$('.nav').forEach(button => button.classList.toggle('active', button.dataset.page === page)); try { await pages[page](); } catch (error) { toast(error.message); } }
 
   function showLogin() {
-    const app = $('#app'); app.replaceChildren(); const box = document.createElement('div'); box.className = 'content'; const panel = document.createElement('div'); panel.className = 'panel'; const eyebrow = document.createElement('p'); eyebrow.className = 'eyebrow'; eyebrow.textContent = 'STARHARBOR OPS'; const heading = document.createElement('h1'); heading.textContent = '管理员登录'; const intro = document.createElement('p'); intro.textContent = '使用后台管理员邮箱和密码进入控制台。'; const form = document.createElement('form'); form.className = 'form'; const email = document.createElement('input'); email.type = 'email'; email.required = true; email.placeholder = '管理员邮箱'; const password = document.createElement('input'); password.type = 'password'; password.required = true; password.placeholder = '密码'; const button = document.createElement('button'); button.className = 'button'; button.textContent = '登录控制台'; form.append(email, password, button); form.onsubmit = async event => { event.preventDefault(); try { const result = await api('/api/auth/login', { method: 'POST', body: JSON.stringify({ email: email.value, password: password.value }) }); state.user = result.user; if (state.user?.role !== 'admin') throw new Error('该账号没有管理员权限'); $('#adminEmail').textContent = state.user.email; toast('登录成功'); addUsersNav(); go('dashboard'); } catch (error) { toast(error.message); } }; panel.append(eyebrow, heading, intro, form); box.append(panel); app.append(box); }
+    const app = $('#app'); app.replaceChildren(); const box = document.createElement('div'); box.className = 'content'; const panel = document.createElement('div'); panel.className = 'panel'; const eyebrow = document.createElement('p'); eyebrow.className = 'eyebrow'; eyebrow.textContent = 'STARHARBOR OPS'; const heading = document.createElement('h1'); heading.textContent = '管理员登录'; const intro = document.createElement('p'); intro.textContent = '使用后台管理员邮箱和密码进入控制台。'; const form = document.createElement('form'); form.className = 'form'; const email = document.createElement('input'); email.type = 'email'; email.required = true; email.placeholder = '管理员邮箱'; const password = document.createElement('input'); password.type = 'password'; password.required = true; password.placeholder = '密码'; const button = document.createElement('button'); button.className = 'button'; button.textContent = '登录控制台'; form.append(email, password, button); form.onsubmit = async event => { event.preventDefault(); try { const result = await api('/api/auth/login', { method: 'POST', body: JSON.stringify({ email: email.value, password: password.value }) }); state.user = result.user; if (state.user?.role !== 'admin') throw new Error('该账号没有管理员权限'); $('#adminEmail').textContent = state.user.email; toast('登录成功'); addUsersNav(); const hash=location.hash.replace(/^#/, ''); const initial=['dashboard','orders','products','categories','settings','users','wallet','externalSites'].includes(hash)?hash:'dashboard'; go(initial); } catch (error) { toast(error.message); } }; panel.append(eyebrow, heading, intro, form); box.append(panel); app.append(box); }
 
-  function addUsersNav() { if ($('.nav[data-page="users"]')) return; const button = document.createElement('button'); button.className = 'nav'; button.dataset.page = 'users'; button.textContent = '用户 Users'; button.onclick = () => go('users'); $('.side-label').insertAdjacentElement('afterend', button); }
+  function addUsersNav() { if (!$('.nav[data-page="users"]')) { const button = document.createElement('button'); button.className = 'nav'; button.dataset.page = 'users'; button.textContent = '用户 Users'; button.onclick = () => go('users'); $('.side-label').insertAdjacentElement('afterend', button); } const external = $('.nav[data-page="externalSites"]'); if (external) external.onclick = () => go('externalSites'); }
 
   $$('.nav[data-page]').forEach(button => button.onclick = () => go(button.dataset.page));
   $('[data-close]').onclick = () => $('#modal').close(); $('#mobileMenu').onclick = () => $('.side').classList.toggle('open');
@@ -182,7 +321,7 @@
       const boot = await api('/api/bootstrap'); state.csrf = boot.csrf_token || ''; state.user = boot.user; $('#adminEmail').textContent = state.user?.email || '';
       if (!state.user) { showLogin(); return; }
       if (state.user.role !== 'admin') { showLogin(); toast('需要管理员权限'); return; }
-      addUsersNav(); go('dashboard');
+      addUsersNav(); const hash=location.hash.replace(/^#/, ''); const initial=['dashboard','orders','products','categories','settings','users','wallet','externalSites'].includes(hash)?hash:'dashboard'; go(initial);
     } catch (error) { showLogin(); toast(error.message); }
   })();
 })();

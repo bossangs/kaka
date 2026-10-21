@@ -18,6 +18,12 @@ _LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 
 
 def _env(name, default=""):
+    from flask import has_app_context,current_app
+    if has_app_context() and 'business_config' in current_app.extensions:
+        if name=='APP_SECRET_KEY':return current_app.config['SECRET_KEY']
+        if name=='SMTP_ALLOW_LOCAL_PLAINTEXT':return 'false'
+        from .business_config import runtime_value
+        return str(runtime_value('mail','__enabled' if name=='MAIL_ENABLED' else name,default))
     return os.environ.get(name, default)
 
 
@@ -54,6 +60,15 @@ def _config():
 
 
 def mail_status():
+    from flask import has_app_context,current_app
+    if has_app_context() and 'business_config' in current_app.extensions:
+        try:
+            state=next(row for row in current_app.extensions['business_config']['status']() if row['id']=='mail')
+            return {'enabled':state['enabled'],'configured':state['configured'],'missing':state['missing'],
+                    'include_delivery':_env('MAIL_INCLUDE_DELIVERY','false').lower() in _TRUE,
+                    'SMTPsecurity':_env('SMTP_SECURITY','starttls'),'smtp_security':_env('SMTP_SECURITY','starttls')}
+        except Exception:
+            return {'enabled':False,'configured':False,'missing':['CONFIG_UNAVAILABLE'],'include_delivery':False,'smtp_security':''}
     cfg, missing = _config()
     enabled = _enabled()
     security = (cfg or {}).get("security", _env("SMTP_SECURITY", "starttls").lower())
@@ -71,6 +86,11 @@ def _message_id(delivery_id):
 
 def enqueue(conn, delivery_id):
     """Queue a delivery in the caller's transaction when mail is enabled."""
+    from flask import has_app_context,current_app
+    # Complete applications use the unified notification queue; retain legacy
+    # standalone behavior only for compatibility and isolated protocol tests.
+    if has_app_context() and 'business_config' in current_app.extensions:
+        return False
     if not _enabled():
         return False
     conn.execute("""INSERT OR IGNORE INTO delivery_emails
@@ -104,6 +124,9 @@ def _body(app, row, delivery, order, decrypt, shop_info):
 
 def _smtp_send(cfg, message):
     klass = smtplib.SMTP_SSL if cfg["security"] == "ssl" else smtplib.SMTP
+    if cfg.get('restricted'):
+        from .notification_transport import PublicSMTP,PublicSMTPSSL
+        klass=PublicSMTPSSL if cfg['security']=='ssl' else PublicSMTP
     kwargs = {"timeout": cfg["timeout"]}
     if cfg["security"] == "ssl":
         kwargs["context"] = ssl.create_default_context()
@@ -128,6 +151,9 @@ def _error_kind(exc):
 def process_batch(app, limit=20):
     """Claim and send up to *limit* queued messages, without holding DB locks over SMTP."""
     result = {"claimed": 0, "sent": 0, "failed": 0, "waiting": 0}
+    if 'business_config' in getattr(app,'extensions',{}):
+        result['waiting']=1
+        return result
     if not _enabled():
         result["waiting"] = 1
         return result

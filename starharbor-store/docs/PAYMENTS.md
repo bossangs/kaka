@@ -1,5 +1,7 @@
 # STARHARBOR 支付实现说明
 
+> 当前完整应用优先使用后台保存的支付配置；未保存的渠道兼容环境模板，保存后的开关与秘密以后台为准。以下环境字段用于兼容与字段参考，不会覆盖已经保存的数据库配置。详见 [后台配置](BACKEND-CONFIG.md)。
+
 实现位于 `shop/payments.py`，只使用 `requests` 与 `cryptography`，没有复制任何第三方商城源码。所有适配器默认关闭；开关为 `true` 但凭据不全时仍视为不可用并拒绝下单/通知处理。网络请求统一超时，endpoint 必须为 HTTPS（PayPal 仅允许官方生产域名，或显式 `PAYPAL_SANDBOX=true` 的官方 sandbox 域名）；错误不会回显密钥或供应商响应。
 
 ## 后端调用契约

@@ -12,6 +12,8 @@ CREATE TABLE IF NOT EXISTS payment_events(event_id TEXT PRIMARY KEY,payment_no T
 CREATE TABLE IF NOT EXISTS api_nonces(api_key_id INTEGER NOT NULL REFERENCES api_keys(id),nonce TEXT NOT NULL,created_epoch INTEGER NOT NULL,PRIMARY KEY(api_key_id,nonce));
 CREATE TABLE IF NOT EXISTS api_idempotency(api_key_id INTEGER NOT NULL REFERENCES api_keys(id),idempotency_key TEXT NOT NULL,request_hash TEXT NOT NULL,order_id INTEGER NOT NULL REFERENCES orders(id),created_at TEXT NOT NULL,PRIMARY KEY(api_key_id,idempotency_key));
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS payment_configs(provider TEXT NOT NULL,key TEXT NOT NULL,value_enc TEXT NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(provider,key));
+CREATE TABLE IF NOT EXISTS business_configs(group_id TEXT NOT NULL,key TEXT NOT NULL,value_enc TEXT NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(group_id,key));
 CREATE TABLE IF NOT EXISTS rate_limits(bucket TEXT PRIMARY KEY,count INTEGER NOT NULL,reset_epoch INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS audit_log(id INTEGER PRIMARY KEY,admin_id INTEGER,action TEXT NOT NULL,target TEXT NOT NULL,created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_products_active ON products(active,category_id);

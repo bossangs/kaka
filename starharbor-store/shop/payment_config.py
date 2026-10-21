@@ -1,0 +1,193 @@
+"""Database-backed payment settings and validation.
+
+The adapter modules use this service in an application context; outside Flask it
+is intentionally possible to use their legacy environment-based unit fixtures.
+"""
+from __future__ import annotations
+import ipaddress, math, re, socket
+from decimal import Decimal, InvalidOperation
+from flask import g, request
+from cryptography.hazmat.primitives import serialization
+
+SPECS = {
+    "alipay": {"name":"支付宝", "fields":[
+        ("ALIPAY_APP_ID","应用 ID",False,True,"string","支付宝开放平台应用 ID"),
+        ("ALIPAY_PRIVATE_KEY","应用私钥",True,True,"pem_private","RSA 私钥，至少 2048 位"),
+        ("ALIPAY_PUBLIC_KEY","支付宝公钥",True,True,"pem_public","RSA 公钥，至少 2048 位"),
+        ("ALIPAY_ENDPOINT","网关地址",False,True,"url","仅允许支付宝官方 HTTPS 网关"),]},
+    "wechat": {"name":"微信支付", "fields":[
+        ("WECHAT_APPID","AppID",False,True,"string","微信公众平台或开放平台 AppID"),
+        ("WECHAT_MCHID","商户号",False,True,"string","微信支付商户号"),
+        ("WECHAT_SERIAL_NO","商户证书序列号",True,True,"string","API v3 商户证书序列号"),
+        ("WECHAT_PRIVATE_KEY","商户私钥",True,True,"pem_private","RSA 私钥，至少 2048 位"),
+        ("WECHAT_API_V3_KEY","API v3 密钥",True,True,"v3_key","必须恰好 32 字节"),
+        ("WECHAT_PLATFORM_PUBLIC_KEY","平台公钥",True,True,"pem_public","RSA 公钥，至少 2048 位"),
+        ("WECHAT_ENDPOINT","API 地址",False,True,"url","仅允许微信官方 HTTPS API"),]},
+    "paypal": {"name":"PayPal", "fields":[
+        ("PAYPAL_CLIENT_ID","Client ID",True,True,"string","PayPal 应用 Client ID"),
+        ("PAYPAL_CLIENT_SECRET","Client Secret",True,True,"string","PayPal 应用密钥"),
+        ("PAYPAL_WEBHOOK_ID","Webhook ID",True,True,"string","PayPal Webhook ID"),
+        ("PAYPAL_API_BASE","API 地址",False,True,"url","仅允许 PayPal 官方 HTTPS API"),
+        ("PAYPAL_CNY_PER_USD","人民币兑美元汇率",False,True,"rate","必须为正的有限十进制数"),
+        ("PAYPAL_SANDBOX","沙盒模式",False,False,"boolean","启用 PayPal 沙盒 API"),]},
+    "bepusdt": {"name":"USDT · TRC20", "fields":[
+        ("BEPUSDT_API_URL","API 地址",False,True,"url","HTTPS 网关；拒绝私网、本机和重定向"),
+        ("BEPUSDT_API_TOKEN","API Token",True,True,"string","BEpusdt API Token"),]},
+}
+
+
+def _in_app():
+    try:
+        from flask import has_app_context
+        return has_app_context()
+    except Exception: return False
+
+
+def _raw_values():
+    if not _in_app(): return {}
+    if hasattr(g, "payment_config_snapshot"): return g.payment_config_snapshot
+    # Runtime injects db/encrypt/decrypt on the app object through services.
+    from flask import current_app
+    getter = getattr(current_app, "payment_config_db", None)
+    db = getter() if getter else g.get("db")
+    if db is None:
+        return {}
+    rows = db.execute("SELECT provider,key,value_enc FROM payment_configs").fetchall()
+    decrypt = getattr(__import__("flask").current_app, "payment_config_decrypt", None)
+    values = {}
+    invalid = set()
+    for row in rows:
+        try: values[(row["provider"], row["key"])] = decrypt(row["value_enc"]) if decrypt else ""
+        except Exception:
+            invalid.add(row["provider"])
+    g.payment_config_invalid = invalid
+    g.payment_config_snapshot = values
+    return values
+
+
+def runtime_value(key, default=""):
+    if _in_app():
+        provider = next((p for p,s in SPECS.items() if any(f[0] == key for f in s["fields"])), None)
+        return _raw_values().get((provider,key), default) if provider else default
+    import os
+    value = os.getenv(key, default).strip()
+    if key.endswith(("PRIVATE_KEY","PUBLIC_KEY")) and "-----BEGIN" in value: value=value.replace("\\n","\n")
+    return value
+
+
+def _endpoint(value, kind):
+    from urllib.parse import urlsplit
+    try: p=urlsplit(value); host=(p.hostname or "").lower(); port=p.port
+    except ValueError as exc: raise ValueError("端点格式不合法") from exc
+    if p.scheme.lower() != "https" or not host or p.username or p.password or p.query or p.fragment or port not in (None,443): raise ValueError("端点必须为无凭据的 HTTPS 地址")
+    try:
+        ip=ipaddress.ip_address(host)
+    except ValueError:
+        ip=None
+    if ip is not None and (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_unspecified):
+        raise ValueError("端点禁止指向私网或本机")
+    if ip is None and "." not in host: raise ValueError("端点主机名不合法")
+    allowed={"ALIPAY_ENDPOINT":{"openapi.alipay.com","openapi-sandbox.dl.alipaydev.com"},"WECHAT_ENDPOINT":{"api.mch.weixin.qq.com"},"PAYPAL_API_BASE":{"api-m.paypal.com","api-m.sandbox.paypal.com"}}
+    if kind in allowed and host not in allowed[kind]: raise ValueError("端点不在供应商 allowlist")
+    return value.rstrip("/")
+
+
+def validate(key, value):
+    if not isinstance(value,str) or len(value)>20000 or not value.strip(): raise ValueError(f"{key} 格式不合法")
+    value = value.strip() if not key.endswith(("PRIVATE_KEY", "PUBLIC_KEY")) else value.strip()
+    spec=next((f for s in SPECS.values() for f in s["fields"] if f[0]==key),None)
+    if not spec: raise ValueError("未知配置字段")
+    typ=spec[4]
+    if typ=="url": return _endpoint(value,key)
+    if typ=="v3_key" and len(value.encode()) != 32: raise ValueError("WECHAT_API_V3_KEY 必须为 32 字节")
+    if typ in ("pem_private","pem_public"):
+        try:
+            obj = serialization.load_pem_private_key(value.encode(),None) if typ=="pem_private" else serialization.load_pem_public_key(value.encode())
+            from cryptography.hazmat.primitives.asymmetric import rsa
+            if not isinstance(obj, (rsa.RSAPrivateKey, rsa.RSAPublicKey)) or obj.key_size < 2048: raise ValueError
+        except Exception as exc: raise ValueError(f"{key} 必须是至少 2048 位 RSA PEM") from exc
+    if typ=="rate":
+        try: d=Decimal(value)
+        except InvalidOperation as exc: raise ValueError("汇率格式不合法") from exc
+        if not d.is_finite() or d<=0: raise ValueError("汇率必须为正的有限数")
+    if typ=="boolean" and value.lower() not in ("true","false"): raise ValueError("布尔值不合法")
+    return value
+
+
+def configured(provider, values=None):
+    values=values if values is not None else {(p,k):runtime_value(k) for p,s in SPECS.items() for k,*_ in s["fields"]}
+    missing=[f[0] for f in SPECS[provider]["fields"] if f[3] and not values.get((provider,f[0]),"")]
+    invalid = getattr(g, "payment_config_invalid", set()) if _in_app() else set()
+    return not missing and provider not in invalid, missing + (["DECRYPTION_ERROR"] if provider in invalid else [])
+
+
+def status():
+    vals=_raw_values() if _in_app() else None
+    result=[]
+    for provider,spec in SPECS.items():
+        if vals is None: vals={(p,k):runtime_value(k) for p,x in SPECS.items() for k,*_ in x["fields"]}
+        ok,missing=configured(provider,vals)
+        enabled=vals.get((provider,"__enabled"),"false").lower()=="true"
+        result.append({"id":provider,"name":spec["name"],"enabled":enabled and ok,"configured":ok,"missing":missing})
+    return result
+
+
+def register(app, services):
+    db, transaction, fail, body, success = (services.namespace[k] for k in ("db","transaction","fail","body","success"))
+    require_admin, current, encrypt = services.namespace["require_admin"], services.namespace["current"], services.namespace["encrypt"]
+    app.payment_config_decrypt=services.namespace["decrypt"]
+    @app.get('/api/admin/payment-settings')
+    def get_settings():
+        require_admin(); vals=_raw_values(); channels=[]
+        for provider,spec in SPECS.items():
+            ok,missing=configured(provider,vals); enabled=vals.get((provider,"__enabled"),"false").lower()=="true"
+            fields=[]
+            for key,label,secret,required,typ,help_text in spec["fields"]:
+                present=bool(vals.get((provider,key),"")); item={"key":key,"label":label,"secret":secret,"value":None if secret else vals.get((provider,key),""),"configured":present,"required":required,"type":typ,"help":help_text}
+                fields.append(item)
+            channels.append({"id":provider,"name":spec["name"],"enabled":enabled and ok,"configured":ok,"fields":fields})
+        return success(channels=channels)
+    @app.put('/api/admin/payment-settings/<provider>')
+    def put_settings(provider):
+        require_admin()
+        if provider not in SPECS: fail('未知支付渠道',404)
+        data=body(); enabled=data.get("enabled")
+        if not isinstance(enabled,bool) or not isinstance(data.get("values",{}),dict) or not isinstance(data.get("clear_secrets",[]),list): fail('配置请求格式不合法')
+        updates=data.get("values",{}); clear_list=data.get("clear_secrets",[])
+        if any(not isinstance(k,str) for k in clear_list): fail('清空字段必须是字符串')
+        clears=set(clear_list)
+        allowed={f[0]:f for f in SPECS[provider]["fields"]}
+        if any(k not in allowed for k in updates) or any(k not in allowed or not allowed[k][2] for k in clears): fail('未知或不可清除的字段')
+        try:
+            with transaction() as conn:
+                old={}; damaged=set()
+                for row in conn.execute('SELECT key,value_enc FROM payment_configs WHERE provider=?',(provider,)).fetchall():
+                    if row['key'] == '__enabled': continue
+                    try: old[(provider,row['key'])] = services.namespace['decrypt'](row['value_enc'])
+                    except Exception: damaged.add(row['key'])
+                # An explicit disable may discard unreadable rows; never re-enable an unreplaced damaged field.
+                if enabled and any(k not in updates or not isinstance(updates[k],str) or not updates[k].strip() for k in damaged):
+                    fail('已保存配置损坏，请保持关闭并重新填写相应字段',409)
+                new=dict(old)
+                for k,v in updates.items():
+                    if not isinstance(v,str): fail('配置值必须为字符串')
+                    if v.strip()=="":
+                        if not allowed[k][2]: new.pop((provider,k),None)
+                        continue
+                    new[(provider,k)]=validate(k,v)
+                for k in clears: new.pop((provider,k),None)
+                if provider == "paypal" and new.get((provider,"PAYPAL_API_BASE")):
+                    from urllib.parse import urlsplit
+                    sandbox = new.get((provider,"PAYPAL_SANDBOX"),"false").lower()=="true"
+                    is_sandbox = "sandbox" in (urlsplit(new[(provider,"PAYPAL_API_BASE")]).hostname or "")
+                    if sandbox != is_sandbox: fail('PayPal API 地址与沙盒模式不匹配')
+                missing=[f[0] for f in SPECS[provider]["fields"] if f[3] and not new.get((provider,f[0]),"")]
+                if enabled and missing: fail('配置未完整，不能启用：'+', '.join(missing),409)
+                conn.execute('DELETE FROM payment_configs WHERE provider=?',(provider,))
+                for (p,k),v in new.items(): conn.execute('INSERT INTO payment_configs(provider,key,value_enc,updated_at) VALUES(?,?,?,datetime(\'now\'))',(p,k,encrypt(v)))
+                conn.execute('INSERT INTO payment_configs(provider,key,value_enc,updated_at) VALUES(?,?,?,datetime(\'now\'))',(provider,'__enabled',encrypt('true' if enabled else 'false')))
+                user=current(); conn.execute('INSERT INTO audit_log(admin_id,action,target,created_at) VALUES(?,?,?,datetime(\'now\'))',(user['id'],'payment-settings.save',provider))
+        except ValueError as exc:
+            fail(str(exc), 400)
+        g.pop('payment_config_snapshot',None); g.pop('payment_config_invalid',None)
+        return get_settings()

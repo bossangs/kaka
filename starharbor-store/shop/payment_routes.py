@@ -47,6 +47,10 @@ def register(app, services):
         status = next((item for item in payments.payment_status() if item['id'] == provider), None)
         if not status or not status['enabled'] or not status['configured']: fail('支付渠道未配置或未启用', 503)
         with transaction() as conn:
+            row = conn.execute('SELECT * FROM orders WHERE id=?', (row['id'],)).fetchone()
+            if row['status'] in ('paid','fulfilled'):
+                return success(order=order_view(row, True), checkout={'kind':'completed'})
+            if row['status'] != 'pending' or row['expires_at'] <= utc(): fail('订单不可支付',409)
             pay = conn.execute('SELECT * FROM payments WHERE order_id=? AND provider=?', (row['id'], provider)).fetchone()
             if pay and pay['checkout_json']:
                 return success(checkout=json.loads(pay['checkout_json']), payment_no=pay['payment_no'])

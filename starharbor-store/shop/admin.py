@@ -50,19 +50,22 @@ def register(app, services):
     @app.route('/api/admin/categories/<int:category_id>', methods=['PUT', 'DELETE'])
     def admin_categories(category_id=None):
         require_admin()
-        if request.method == 'GET': return list_categories()
+        if request.method == 'GET': return success(items=[dict(row) for row in db().execute('SELECT id,name,slug FROM categories ORDER BY id')])
         if request.method == 'DELETE':
-            if db().execute('SELECT 1 FROM products WHERE category_id=?', (category_id,)).fetchone(): fail('分类仍有商品，请先调整分类', 409)
-            db().execute('DELETE FROM categories WHERE id=?', (category_id,)); audit('category.delete', category_id)
+            with transaction() as conn:
+                if not conn.execute('SELECT 1 FROM categories WHERE id=?',(category_id,)).fetchone(): fail('分类不存在',404)
+                if conn.execute('SELECT 1 FROM products WHERE category_id=?', (category_id,)).fetchone(): fail('分类仍有商品，请先调整分类', 409)
+                conn.execute('DELETE FROM categories WHERE id=?', (category_id,)); audit('category.delete', category_id)
             return success()
         data = body(); name = text(data.get('name', ''), 80); slug = text(data.get('slug', ''), 80)
         if not name or not re.fullmatch(r'[a-z0-9-]{1,80}', slug): fail('名称必填，slug只允许小写英文、数字和连字符')
-        if category_id:
-            if not db().execute('SELECT 1 FROM categories WHERE id=?', (category_id,)).fetchone(): fail('分类不存在', 404)
-            db().execute('UPDATE categories SET name=?,slug=? WHERE id=?', (name, slug, category_id))
-        else:
-            category_id = db().execute('INSERT INTO categories(name,slug,created_at) VALUES(?,?,?)', (name, slug, utc())).lastrowid
-        audit('category.save', category_id)
+        with transaction() as conn:
+            if category_id:
+                if not conn.execute('SELECT 1 FROM categories WHERE id=?', (category_id,)).fetchone(): fail('分类不存在', 404)
+                conn.execute('UPDATE categories SET name=?,slug=? WHERE id=?', (name, slug, category_id))
+            else:
+                category_id = conn.execute('INSERT INTO categories(name,slug,created_at) VALUES(?,?,?)', (name, slug, utc())).lastrowid
+            audit('category.save', category_id)
         return success(category=dict(db().execute('SELECT * FROM categories WHERE id=?', (category_id,)).fetchone()))
 
     @app.route('/api/admin/products', methods=['GET', 'POST'])
@@ -134,6 +137,8 @@ def register(app, services):
                 delivery_id = conn.execute('INSERT INTO deliveries(order_id,product_id,product_name,content_enc,delivery_type,created_at) VALUES(?,?,?,?,?,?)', (row['id'], line['product_id'], line['name'], encrypt(content), 'manual', utc())).lastrowid
                 from .mailer import enqueue
                 enqueue(conn, delivery_id)
+                from .notifications import enqueue_delivery
+                enqueue_delivery(conn, delivery_id)
             conn.execute("UPDATE orders SET status='fulfilled' WHERE id=?", (row['id'],)); audit('order.fulfill', no)
         return success(order=order_view(order_by_no(no), True))
 
@@ -167,6 +172,8 @@ def register(app, services):
     @app.post('/api/admin/delivery-emails/<int:mail_id>/retry')
     def retry_delivery_email(mail_id):
         require_admin(); rate_limit('delivery-email-retry', 30)
+        if 'business_config' in app.extensions:
+            fail('旧版邮件队列仅保留历史记录，请在全部通知记录中处理新任务',409)
         from .mailer import mail_status
         config = mail_status()
         if not config['enabled'] or not config['configured']: fail('请先完成SMTP配置并启用邮件通知', 503)
@@ -207,10 +214,34 @@ def register(app, services):
 
     @app.cli.command('reset-admin-password')
     def reset_admin_password():
-        """Interactively reset bootstrap administrator; no password CLI argument."""
+        """Interactively reset only this site's configured bootstrap administrator."""
         import click
-        new_password = click.prompt('新管理员密码', hide_input=True, confirmation_prompt=True)
+        import getpass
+        import sys
+        import warnings
+        try: admin_email = email(app.config.get('ADMIN_EMAIL', ''))
+        except APIError as exc: raise click.ClickException(exc.message)
+        if not sys.stdin.isatty():
+            raise click.ClickException('请在交互式终端运行，禁止通过管道提供密码。')
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter('error', getpass.GetPassWarning)
+                new_password = getpass.getpass('新管理员密码: ')
+                confirmation = getpass.getpass('再次输入新管理员密码: ')
+        except (getpass.GetPassWarning, EOFError):
+            raise click.ClickException('无法安全隐藏输入，未修改密码。')
+        if new_password != confirmation:
+            raise click.ClickException('两次密码不一致，未修改密码。')
+        if new_password != new_password.strip():
+            raise click.ClickException('密码首尾不能包含空白，未修改密码。')
         try: new_password = password(new_password)
         except APIError as exc: raise click.ClickException(exc.message)
-        db().execute('UPDATE users SET password_hash=? WHERE email=? AND role=?', (generate_password_hash(new_password), admin_email, 'admin'))
-        click.echo('管理员密码已重置。请妥善保管本机环境文件。')
+        new_hash = generate_password_hash(new_password)
+        with transaction() as conn:
+            target = conn.execute('SELECT id FROM users WHERE email=? AND role=?', (admin_email, 'admin')).fetchone()
+            if target is None:
+                raise click.ClickException('本站管理员不存在，未修改密码。')
+            changed = conn.execute('UPDATE users SET password_hash=? WHERE id=? AND email=? AND role=?', (new_hash, target['id'], admin_email, 'admin'))
+            if changed.rowcount != 1:
+                raise click.ClickException('更新数量异常，已回滚。')
+        click.echo('已配置的管理员密码已重置。')

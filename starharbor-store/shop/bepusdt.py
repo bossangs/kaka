@@ -24,11 +24,31 @@ _TIMEOUT = 10
 _ACTUAL_RE = re.compile(r"^(?:0|[1-9]\d*)(?:\.\d{1,6})?$")
 
 
+def _post(url, **kwargs):
+    from flask import has_app_context
+    if has_app_context():
+        from .payment_transport import post
+        return post(url, **kwargs)
+    return requests.post(url, **kwargs)
+
+
 def _env(name: str, default: str = "") -> str:
+    from flask import has_app_context
+    if has_app_context():
+        try:
+            from .payment_config import runtime_value
+            return str(runtime_value(name, default)).strip()
+        except Exception:
+            return default
     return os.getenv(name, default).strip()
-
-
 def _enabled() -> bool:
+    try:
+        from .payment_config import status
+        from flask import has_app_context
+        if has_app_context():
+            return next((row['enabled'] for row in status() if row['id'] == _ID), False)
+    except Exception:
+        return False
     return _env("BEPUSDT_ENABLED", "false").lower() == "true"
 
 
@@ -55,6 +75,10 @@ def quote(total_cents: int) -> tuple[int, str]:
 
 def _api_url() -> str:
     raw = _env("BEPUSDT_API_URL")
+    from flask import has_app_context
+    if has_app_context():
+        from .payment_config import _endpoint
+        return _endpoint(raw, 'BEPUSDT_API_URL')
     try:
         p = urlsplit(raw)
     except ValueError as exc:
@@ -193,7 +217,7 @@ def create_checkout(payment: Mapping[str, Any], order: Mapping[str, Any], base_u
         "timeout": int(timeout), "name": str(order["order_no"])}
     body["signature"] = _sign(body)
     try:
-        response = requests.post(api + "/api/v1/order/create-transaction", json=body,
+        response = _post(api + "/api/v1/order/create-transaction", json=body,
                                  headers={"Content-Type": "application/json"},
                                  timeout=_TIMEOUT, allow_redirects=False)
         response.raise_for_status()

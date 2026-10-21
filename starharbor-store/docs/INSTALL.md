@@ -1,78 +1,139 @@
-# Docker 安装与管理
+# STARHARBOR 安装与首次上线
 
-## 只安装 Docker 就能运行
+本文仅用于已授权主机；将 `/opt/starharbor`、`shop.example.com` 换成自己的值。不要公开真实 IP、域名、凭据、`.env` 或数据库内容。
 
-安装 Docker Engine 与 Compose V2，验证 `docker version`、`docker compose version`。推荐 Linux 服务器 2 核 / 2GB 以上，磁盘至少留 2GB；这是小型单店配置。
+## 1. 边界
+
+- Ubuntu 22.04/24.04 或 Debian 12/13，至少 2 vCPU、2 GiB 内存、sudo、足够磁盘。
+- SQLite 是单写者；Compose 只运行一套 `shop` 与 `mailer`，共享 `/app/data/store.db`。
+- 支付、邮件、Telegram、SEO/IndexNow 默认关闭；外部站点仅协议/缓存/映射/手工导入，不实现自动采购、回调、反向供货或库存联动。导入商品默认为 `active=0`、手工交付、库存 0。
+
+## 2. 官方 Docker、Git、rsync
+
+先处理旧包，勿混用发行版 `docker-compose` 与官方插件：
 
 ```bash
-unzip starharbor-store-docker.zip
-cd starharbor-store
+sudo apt-get update
+# 仅对新主机或已完成维护评估的主机处理冲突包；不要中断其他容器业务。
+# 先查看：dpkg -l | grep -E 'docker.io|docker-compose|containerd|runc'
+# 如已安装发行版冲突包，只卸载实际存在且已确认可移除的包，然后继续。
+sudo apt-get install -y ca-certificates curl git rsync gnupg dnsutils ufw
+sudo install -m 0755 -d /etc/apt/keyrings
+sudo curl -fsSL https://download.docker.com/linux/$(. /etc/os-release && printf '%s' "$ID")/gpg -o /etc/apt/keyrings/docker.asc
+sudo chmod a+r /etc/apt/keyrings/docker.asc
+printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/%s %s stable\n' "$(dpkg --print-architecture)" "$(. /etc/os-release && printf '%s' "$ID")" "$(. /etc/os-release && printf '%s' "$VERSION_CODENAME")" | sudo tee /etc/apt/sources.list.d/docker.list >/dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo systemctl enable --now docker
+sudo docker version; sudo docker compose version; git --version; rsync --version | head -1
+```
+
+若旧包有依赖冲突，先停用并记录冲突服务；不要保留两套 Compose。`docker` 组等同 root 权限：
+
+```bash
+sudo usermod -aG docker "$USER"   # 重新登录后生效
+```
+
+## 3. 代码与配置
+
+`/opt` 需要特权；创建后要 `chown` 给部署用户，或全程使用 root：
+
+```bash
+sudo mkdir -p /opt/starharbor
+sudo chown "$USER":"$USER" /opt/starharbor
+git clone --branch main --single-branch https://github.com/bossangs/kaka /opt/starharbor
+cd /opt/starharbor/starharbor-store
+git status --short
 sh scripts/init.sh
+umask 077; stat -c '%a %n' .env
+```
+
+`init.sh` 用一次性 Python 容器创建权限 `0600` 的 `.env`，不需要宿主机 Python；首次镜像下载和构建需要联网。若 `.env` 已存在会拒绝覆盖，不要删除它重新初始化。下文假设当前账号已能使用 Docker；否则逐条给 Docker 命令加 sudo。
+
+用服务器本地编辑器打开 `.env`，例如 `nano .env`（未装编辑器则先安装），在首次启动前完成：
+
+1. 把 `ADMIN_EMAIL` 的示例邮箱改成自己的管理员邮箱，记录随机生成的 `ADMIN_PASSWORD`；没有通用默认密码。
+2. 保留随机的 `APP_SECRET_KEY`，至少 32 字符，不使用聊天里发过的字符串。它不是仅登录用途，而是历史密文的根密钥。
+3. 本机试运行保持 `PUBLIC_BASE_URL=http://127.0.0.1:8080`、`HTTP_PORT=8080`、`SESSION_COOKIE_SECURE=false`；正式域名稍后按 HTTPS 步骤改。
+4. `DEMO_SEED=false` 保持空店，自己添加商品；仅一次性演示环境可设 true。演示 TEST 卡密没有真实价值，不能当正式商品。
+5. 不要把真实 `.env`、密钥、SQLite、卡密 CSV 或备份提交到 Git。不要把完整 `docker compose config`、`env` 输出贴到公开工单；配置校验用 `--quiet`。
+
+至少保持 `BIND_ADDRESS=127.0.0.1`、`MAIL_ENABLED=false`、所有支付开关 false、`SEO_INDEXING_ENABLED=false`、`INDEXNOW_ENABLED=false`。Compose `environment` 覆盖 `env_file`；支付未保存的渠道可兼容环境配置，保存后支付配置以后台数据库值优先；商店名称等运营设置也保存到数据库，**不是全部 `.env`**。管理员首次身份来自启动配置，与后台运营设置不同。邮件、Telegram、SEO 设置由后台加密保存，仅改 `.env` 不会覆盖。
+
+## 4. 启动
+
+```bash
+docker compose config --quiet
 docker compose up -d --build
 docker compose ps
+curl -fsS http://127.0.0.1:${HTTP_PORT:-8080}/health
 ```
 
-初始化脚本用 Docker 中的 Python 生成 `.env`，不要求宿主机装 Python/Node。脚本中的工具镜像必须已能被 Docker 拉取；若未在本地，Docker 会先下载镜像，运行阶段禁用网络。Windows Docker Desktop 可在 WSL 终端运行上面命令，或直接运行：
+前台是 `http://127.0.0.1:8080/`，后台是 `http://127.0.0.1:8080/admin`。远程服务器的 127.0.0.1 只对服务器本机可达；可在自己的电脑用 SSH 隧道 `ssh -L 8080:127.0.0.1:8080 user@server` 后访问本机，或者先配好下文 HTTPS。不要为方便测试直接把后台端口暴露公网。
 
-```powershell
-docker run --rm --network none -v "${PWD}:/setup" -w /setup python:3.12.12-slim-bookworm python scripts/init.py
-docker compose up -d --build
-```
-
-如果本机已经有 Python 3，也可以使用 `python3 scripts/init.py`，效果相同。初始化工具不会覆盖现有 `.env`。
-
-## 第一次管理后台初始化
-
-第一次容器启动会创建 SQLite 表和管理员。前台 `http://127.0.0.1:8080/`，后台 `http://127.0.0.1:8080/admin`，健康检查 `/health`。
-
-在本机文本编辑器打开 `.env`，读取 `ADMIN_EMAIL` 和 `ADMIN_PASSWORD`，使用该邮箱和随机密码登录后台。安装前可自行修改邮箱；密码应至少 12 位并包含大小写字母和数字。`APP_SECRET_KEY` 是应用签名密钥，不能用弱值或空值。
-
-没有统一默认密码，也没有安装后公开的「一键管理员」接口。重复启动不会覆盖已存在管理员的密码。保留好 `.env`，备份时也要备份它；不要提交 GitHub。
-
-## 演示与正式数据分开
-
-默认 `DEMO_SEED=false`，新安装为干净商城，支付全部禁用。想体验原创示例商品时，在第一次启动前设置 `DEMO_SEED=true`。示例不含有效商品、真实卡密或商户凭据。正式使用应保留 false，并从后台添加自己的分类、商品和卡密。
-
-测试脚本使用独立临时 SQLite，不会给正式数据库插入模拟支付记录。提供的截图来自本地测试实例，不代表已经部署线上商城。
-
-## 后台的日常操作
-
-先创建分类，再创建商品。自动卡密商品在卡密库存中逐行导入，每行一条，系统去重并按未使用库存计数；手工商品填写可售库存。售价使用 CNY，后台可以输入元，但服务端最终只存整数分。
-
-订单创建时预留库存，超时或取消后释放；未付款订单不得发货。付款成功后自动商品分配卡密，手工商品由管理员在订单中填交付内容。混合订单分别记录两类交付，全部完成后才显示已完成。用户在订单中查看交付记录，游客凭订单号、邮箱与查询密码授权查单。
-
-在站点设置修改商店名称与介绍。支付页展示各渠道是否启用、缺少哪些环境变量；商户私钥不在前端保存，按支付文档填写服务器 `.env` 后执行 `docker compose up -d --force-recreate` 使新环境生效。
-
-## 对外访问与 HTTPS
-
-默认绑定 `127.0.0.1:8080`，本机外无法访问，这是有意的安全默认值。推荐使用自己的 Nginx/Caddy 终止 HTTPS 后反代到该地址，不需要把数据库端口暴露公网。
-
-正式域名设置 `PUBLIC_BASE_URL=https://shop.example.com`，同时设 `SESSION_COOKIE_SECURE=true`。回调地址由这个可信配置生成，不使用访客 Host。证书、DNS和反代需要部署方自行配置；本次项目包不改任何现有站点。
-
-临时局域网测试可以改 `BIND_ADDRESS=0.0.0.0`，但应限制防火墙来源；不要用裸 HTTP 公开生产后台。变更配置后 `docker compose up -d --force-recreate`。
-
-## 持久化、重启与备份
-
-应用非 root 运行，数据库位于命名卷 `starharbor_shop-data` 内。`docker compose restart` 重启，`docker compose down` 停站但保留数据；**`docker compose down -v` 会删除数据，不要用于普通重启**。
+首次启动自动建表，无需导入 SQL。数据库没有管理员时才使用 `ADMIN_EMAIL`/`ADMIN_PASSWORD` 初始化；改 `.env` 不会重置已有管理员。忘记密码用交互式命令：
 
 ```bash
-bash scripts/backup.sh
+docker compose exec shop flask --app shop reset-admin-password
 ```
 
-备份工具会短暂停站，创建 `.env` 和完整数据库卷的一致性备份，再恢复服务。备份目录 `backups/时间/` 含敏感数据，不能上传公开仓库。恢复先在空实例创建卷，再停服务，将 `shop-data.tgz` 解压到对应卷并恢复 `.env`，文件所有者应为 UID/GID 10001；不要将备份覆盖到正在收单的数据库。升级前必须先备份，并在测试实例检查兼容性。
+重置命令必须在交互式终端执行，两次隐藏输入，不能用管道、命令行参数传密码。它只针对配置邮箱匹配且角色为 admin 的现有用户，失败不更改密码，不创建管理员或给普通用户提权。新密码需至少 12 字符且同时包含大小写字母和数字，首尾不得有空白；登录按原始密码精确匹配。成功后旧密码和旧会话失效，需要重新登录。若启动提示管理员邮箱不匹配，先恢复正确的 `ADMIN_EMAIL`，不要删除库绕过。
 
-## 常见问题
+登录后台后先保存商店名称/介绍，再新建分类和商品，确认售价、交付方式、上架状态；自动交付商品要导入自己的可用卡密，手动商品需要实际履约能力。钱包人工充值须核款后审批，不能仅凭申请就入账。详见 [钱包和外站](WALLET-EXTERNAL.md)。
 
-`docker compose config --quiet` 可检查缺少的必填变量；不要公开完整 `docker compose config` 输出，它可能展开密钥。`docker compose logs --tail=100 shop` 查看启动错误，`docker compose ps` 查看健康检查。
+后台通知必须保存完整 SMTP 字段并授权测试。存在 `business_config` 时旧 `mailer.process_batch` 会直接 return waiting，不发送旧队列；新发送器由 Gunicorn 内部启动。不要把“字段齐全”当成已发信。`APP_SECRET_KEY` 必须与数据库一起备份，丢失会使历史密文不可读。
 
-如果 8080 已占用，在 `.env` 改 `HTTP_PORT=18080`，并同步 `PUBLIC_BASE_URL=http://127.0.0.1:18080`。权限问题不要使用 `chmod 777`：命名卷初次创建应由镜像内 UID 10001 目录初始化；恢复备份后按上文修正所有权。
+## 5. Caddy、DNS、TLS
 
-已增加发货SMTP邮件通知，但当前仍没有注册邮箱验证功能；注册登录以邮箱作为账号，不要将它误当作已验证邮箱。真实业务上线前需复核售后条款、敏感数据保留策略、业务合规和支付商户授权范围。
+应用只监听本机：`PUBLIC_BASE_URL=https://shop.example.com`、`SESSION_COOKIE_SECURE=true`、`BIND_ADDRESS=127.0.0.1`。先在 DNS 服务商将 A 指向新服务器公网 IPv4；只有配置可用 IPv6 时才添加 AAAA，删除错误或旧 AAAA。等待解析生效，云厂商安全组同样需允许 80/443。
 
-## 忘记管理员密码
+下例是单站点专用服务器配置。已有 Caddy 站点的主机请先备份配置，再把新站块合并，不要直接覆盖其他业务。使用系统自带防火墙前先检查现有规则；SSH 若不是 22 端口，必须先放行实际 SSH 端口，保持第二个 SSH 会话验证，避免锁住自己：
 
-有服务器终端权限时运行 `docker compose exec shop flask --app shop reset-admin-password`，在交互提示中输入并确认新强密码；不要把密码作为命令行参数传入。已存在管理员不会因改 `.env` 而自动重置。应用密钥 `APP_SECRET_KEY` 同时用于加密卡密、交付记录与 API Secret，已有业务数据后不能随意更换；更换前必须设计密钥迁移并保留完整备份。
+```bash
+# 按实际 SSH 端口修改，以下只适用标准 OpenSSH/22。
+sudo ufw allow OpenSSH
+sudo ufw allow 80/tcp
+sudo ufw allow 443/tcp
+sudo ufw status verbose
+# 新主机确认 SSH 规则正确后才启用；已有防火墙不要盲目覆盖规则。
+sudo ufw enable
+sudo apt-get update
+sudo apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl
+a="https://dl.cloudsmith.io/public/caddy/stable/gpg.key"; curl -1sLf "$a" | sudo gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt | sudo tee /etc/apt/sources.list.d/caddy-stable.list
+sudo apt-get update && sudo apt-get install -y caddy
+sudo tee /etc/caddy/Caddyfile >/dev/null <<'CADDY'
+shop.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+CADDY
+sudo caddy validate --config /etc/caddy/Caddyfile
+sudo systemctl enable --now caddy
+sudo systemctl reload caddy
+systemctl --no-pager --full status caddy
+curl -fsSI https://shop.example.com/health
+sudo ufw status verbose
+dig +short A shop.example.com; dig +short AAAA shop.example.com
+```
 
-## 邮件通知升级
+用本地编辑器保存 HTTPS 的 `.env` 值后执行 `docker compose up -d --force-recreate`，仅 restart 不会加载新容器环境。HTTPS 基址会强制 Secure Cookie，不要用 HTTP 访问该登录态。Caddy 自动获取/续期证书；可看 `sudo journalctl -u caddy --since=-30min --no-pager` 排查 DNS、端口和 ACME 错误。
 
-新版Compose会运行shop和mailer两个容器。原安装保留`.env`、APP_SECRET_KEY与原数据卷，先备份再替换代码，补充`mail.env.example`需要的字段后`docker compose up -d --build`。启动会自动创建通知队列表，不清空历史数据。默认不补发旧交付；详细配置见[邮件通知](EMAIL.md)。
+Nginx 不是把片段复制过去：必须实际安装、用 certbot/ACME 获取证书、配置证书路径、`nginx -t`、启用并验证续期。切域名还要同步 DNS、TLS、支付官方回调和邮件链接。
+
+## 6. 验收
+
+上线前保持支付、邮件、Telegram、SEO 关闭并完成测试流程；不要 `BIND_ADDRESS=0.0.0.0` 或 `docker compose down -v`。检查 `docker compose ps`、health、shop/mailer 日志、磁盘和证书。任何升级、迁移、域名或密钥变更先做一致性备份。
+
+
+## 7. 完整上线验收清单
+
+- [ ] `.env` 权限 600，`APP_SECRET_KEY` 已与数据库配套备份，未上传配置和凭据。
+- [ ] `shop` 健康、`mailer` 兼容容器正常，health 200，容器非 root；日志无持续报错。
+- [ ] 管理员登录与退出正常，游客/普通用户不能访问后台接口，忘密可走交互式 CLI。
+- [ ] 分类、商品、库存、价格、上架及交付方式正确；测试只在隔离数据库使用 TEST 数据或零元流程。
+- [ ] 人工充值提交不入账，审批/兑换/余额支付不重复执行；外站导入停用且库存零。
+- [ ] 支付、邮件、Telegram、SEO/IndexNow 仍默认关闭，启用真实服务前完成自己的凭据、回调和重试联调。
+- [ ] 域名、A/AAAA、HTTPS、Cookie、反向代理、支付回调、邮件链接与 PUBLIC_BASE_URL 一致。
+- [ ] 已实测备份、校验、恢复与回滚，不把“容器能启动”当作数据验收完成。
+
+后续操作：[备份/恢复/更新/排错](OPERATIONS.md)、[迁移搬家](MIGRATION.md)、[后台配置](BACKEND-CONFIG.md)。

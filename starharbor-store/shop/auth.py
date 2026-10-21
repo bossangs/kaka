@@ -13,6 +13,7 @@ def register(app, services):
     body = services.namespace["body"]
     success = services.namespace["success"]
     current = services.namespace["current"]
+    sign_in = services.namespace["sign_in"]
     require_user = services.namespace["require_user"]
     require_admin = services.namespace["require_admin"]
     user_view = services.namespace["user_view"]
@@ -32,13 +33,15 @@ def register(app, services):
     def register_user():
         rate_limit('register', 8)
         data = body()
-        address, pwd = email(data.get('email', '')), password(data.get('password', ''))
+        raw_password = data.get('password', '')
+        if isinstance(raw_password, str) and raw_password != raw_password.strip():
+            fail('密码首尾不能包含空白')
+        address, pwd = email(data.get('email', '')), password(raw_password)
         with transaction() as conn:
             if conn.execute('SELECT 1 FROM users WHERE email=?', (address,)).fetchone():
                 fail('邮箱已注册', 409)
             uid = conn.execute('INSERT INTO users(email,password_hash,created_at) VALUES(?,?,?)', (address, generate_password_hash(pwd), utc())).lastrowid
-        session['uid'] = uid
-        session.permanent = True
+        sign_in(db().execute('SELECT * FROM users WHERE id=?', (uid,)).fetchone())
         return success(user=user_view(current()))
 
     @app.post('/api/auth/login')
@@ -49,10 +52,7 @@ def register(app, services):
         pwd = data.get('password', '')
         if not isinstance(pwd, str) or len(pwd) > 256 or row is None or not check_password_hash(row['password_hash'], pwd):
             fail('邮箱或密码错误', 401)
-        csrf = session.get('csrf')
-        session.clear()
-        session['csrf'], session['uid'] = csrf, row['id']
-        session.permanent = True
+        sign_in(row)
         return success(user=user_view(row))
 
     @app.post('/api/auth/logout')

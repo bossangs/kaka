@@ -8,7 +8,7 @@ import zipfile
 root = Path(__file__).resolve().parents[1]
 out = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else root.parent / 'starharbor-store-docker.zip'
 root_files = {'Dockerfile','compose.yaml','requirements.txt','README.md','LICENSE','.gitignore','.dockerignore','.env.example','payment.env.example','seo.env.example','bepusdt.env.example','mail.env.example','SPEC.md'}
-folders = {'shop','templates','static','docs','scripts','tests','evidence','examples'}
+folders = {'shop','templates','static','docs','scripts','tests','examples'}
 blocked = {'__pycache__','.pytest_cache','.git','node_modules','.venv','data','backups'}
 files = []
 for path in root.rglob('*'):

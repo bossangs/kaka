@@ -28,6 +28,13 @@ _WINDOW = 300
 
 
 def _env(name: str, default: str = "") -> str:
+    from flask import has_app_context
+    if has_app_context():
+        try:
+            from .payment_config import runtime_value
+            return str(runtime_value(name, default)).strip()
+        except Exception:
+            return default
     value = os.getenv(name, default).strip()
     if name.endswith(("PRIVATE_KEY", "PUBLIC_KEY")) and "-----BEGIN" in value:
         value = value.replace("\\n", "\n")
@@ -35,6 +42,13 @@ def _env(name: str, default: str = "") -> str:
 
 
 def _enabled(provider: str) -> bool:
+    try:
+        from .payment_config import status
+        from flask import has_app_context
+        if has_app_context():
+            return next((row['enabled'] for row in status() if row['id'] == provider), False)
+    except Exception:
+        return False
     return _env(f"{provider.upper()}_ENABLED", "false").lower() == "true"
 
 
@@ -88,6 +102,13 @@ def _amount(payment: Mapping[str, Any]) -> tuple[int, str]:
 
 def payment_status() -> list[dict[str, Any]]:
     """Return configured/enabled status without exposing secret values."""
+    from flask import has_app_context
+    if has_app_context():
+        from .payment_config import status, SPECS
+        try:
+            return status()
+        except Exception:
+            return [{'id':key,'name':spec['name'],'enabled':False,'configured':False,'missing':['CONFIG_UNAVAILABLE']} for key,spec in SPECS.items()]
     rows = []
     specs = {
         "alipay": ["ALIPAY_APP_ID", "ALIPAY_PRIVATE_KEY", "ALIPAY_PUBLIC_KEY", "ALIPAY_ENDPOINT"],

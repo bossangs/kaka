@@ -43,7 +43,22 @@ class Runtime:
             if not isinstance(value, dict): fail('需要JSON对象')
             return value
         def success(**values): return jsonify(ok=True, **values)
-        def current(): return db().execute('SELECT * FROM users WHERE id=?', (session.get('uid', -1),)).fetchone()
+        def session_signature(user):
+            return hmac.new(app.config['SECRET_KEY'].encode(), ('auth-session:'+user['password_hash']).encode(), hashlib.sha256).hexdigest()
+        def sign_in(user):
+            csrf = session.get('csrf') or secrets.token_urlsafe(32)
+            session.clear()
+            session['csrf'], session['uid'] = csrf, user['id']
+            session['auth_version'] = session_signature(user)
+            session.permanent = True
+        def current():
+            user = db().execute('SELECT * FROM users WHERE id=?', (session.get('uid', -1),)).fetchone()
+            version = session.get('auth_version')
+            if user is None or not isinstance(version, str) or not hmac.compare_digest(version, session_signature(user)):
+                session.pop('uid', None)
+                session.pop('auth_version', None)
+                return None
+            return user
         def require_user():
             user = current()
             if user is None: fail('需要登录', 401)
@@ -139,7 +154,15 @@ class Runtime:
     def init_database(self):
         with self.app.app_context():
             self.db().execute('PRAGMA journal_mode=WAL'); self.db().executescript((self.root/'shop/schema.sql').read_text())
-            if not self.db().execute("SELECT 1 FROM users WHERE role='admin'").fetchone(): self.db().execute('INSERT INTO users(email,password_hash,role,created_at) VALUES(?,?,?,?)',(self.admin_email,generate_password_hash(self.admin_password),'admin',utc()))
+            with self.namespace['transaction']() as conn:
+                configured = conn.execute('SELECT role FROM users WHERE email=?', (self.admin_email,)).fetchone()
+                if configured is not None:
+                    if configured['role'] != 'admin':
+                        raise RuntimeError('配置的管理员邮箱属于普通用户，拒绝自动提权。')
+                elif conn.execute("SELECT 1 FROM users WHERE role='admin'").fetchone():
+                    raise RuntimeError('ADMIN_EMAIL与现有管理员不匹配，未更改账号或密码。')
+                else:
+                    conn.execute('INSERT INTO users(email,password_hash,role,created_at) VALUES(?,?,?,?)', (self.admin_email,generate_password_hash(self.admin_password),'admin',utc()))
             if self.app.config['DEMO_SEED'] and not self.db().execute('SELECT 1 FROM products').fetchone(): self.seed_demo()
     def db(self): return self.namespace['db']()
     def seed_demo(self):

@@ -78,6 +78,8 @@ def register(app, services):
                         conn.execute("UPDATE cards SET status='reserved',order_id=? WHERE id=?", (oid, card['id']))
                 else:
                     conn.execute('UPDATE products SET stock=stock-? WHERE id=?', (quantity, pid))
+            from .notifications import enqueue_order
+            enqueue_order(conn, oid, 'new_order')
             if api_key:
                 conn.execute('INSERT INTO api_idempotency VALUES(?,?,?,?,?)', (api_key['id'], idem, fingerprint, oid, utc()))
         row = order_by_no(no)
@@ -125,8 +127,12 @@ def register(app, services):
             delivery_id = conn.execute('INSERT INTO deliveries(order_id,product_id,product_name,content_enc,delivery_type,created_at) VALUES(?,?,?,?,?,?)', (row['id'], item['product_id'], item['name'], encrypt(content), 'auto', utc())).lastrowid
             from .mailer import enqueue
             enqueue(conn, delivery_id)
+            from .notifications import enqueue_delivery
+            enqueue_delivery(conn, delivery_id)
             conn.execute("UPDATE cards SET status='delivered' WHERE order_id=? AND product_id=?", (row['id'], item['product_id']))
         manual = conn.execute("SELECT 1 FROM order_items WHERE order_id=? AND delivery_type='manual'", (row['id'],)).fetchone()
+        from .notifications import enqueue_order
+        enqueue_order(conn, row['id'], 'paid')
         conn.execute('UPDATE orders SET status=?,paid_at=? WHERE id=?', ('paid' if manual else 'fulfilled', utc(), row['id']))
 
     def apply_event(provider, event):

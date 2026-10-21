@@ -3,10 +3,11 @@ import html
 import ipaddress
 import os
 import re
+import secrets
 from urllib.parse import urljoin, urlparse
 
 import requests
-from flask import Response, jsonify, render_template, request
+from flask import Response, jsonify, render_template, request, current_app, has_app_context, session
 
 KEY_RE = re.compile(r"^[A-Za-z0-9-]{8,128}$")
 ENDPOINTS = {"https://api.indexnow.org/indexnow", "https://www.bing.com/indexnow"}
@@ -69,13 +70,16 @@ def _meta(conn, entity, entity_id):
 
 def _site(conn):
     rows = conn.execute("SELECT key,value FROM seo_settings").fetchall()
-    out = {r[0]: r[1] for r in rows}
+    out = {r[0]: r[1] for r in rows if r[0] != 'indexnow_key_enc'}
     out.setdefault("site_title", "星屿 STARHARBOR · 数字商品航站")
     out.setdefault("site_description", "星屿精选数字商品，清晰交付，可靠查单。")
     # A production-enabled env defaults the admin gate to enabled, while an
     # explicit database value remains the second AND gate.
-    out.setdefault("enabled", "1" if _bool("SEO_INDEXING_ENABLED") else "0")
-    out.setdefault("indexnow", "1" if _bool("INDEXNOW_ENABLED") else "0")
+    managed = has_app_context() and 'seo_secrets' in current_app.extensions
+    out.setdefault("enabled", "0" if managed else ("1" if _bool("SEO_INDEXING_ENABLED") else "0"))
+    out.setdefault("indexnow", "0" if managed else ("1" if _bool("INDEXNOW_ENABLED") else "0"))
+    out.setdefault('indexnow_endpoint','https://api.indexnow.org/indexnow')
+    out['indexnow_key_configured'] = bool(_stored_indexnow_key(current_app,conn)) if managed else bool(os.getenv('INDEXNOW_KEY',''))
     out.setdefault("site_canonical", "/")
     try:
         out["site_canonical"] = _validate_canonical(out["site_canonical"] or "/", allow_empty=False)
@@ -86,7 +90,8 @@ def _site(conn):
 
 def _effective_site(app, conn):
     out = _site(conn)
-    out["enabled"] = "1" if (_bool("SEO_INDEXING_ENABLED") and out.get("enabled") == "1") else "0"
+    if 'seo_secrets' not in app.extensions:
+        out["enabled"] = "1" if (_bool("SEO_INDEXING_ENABLED") and out.get("enabled") == "1") else "0"
     return out
 
 
@@ -106,7 +111,20 @@ def _allowed_urls(app, conn):
     return urls
 
 
+def _stored_indexnow_key(app, conn):
+    try:
+        row=conn.execute("SELECT value FROM seo_settings WHERE key='indexnow_key_enc'").fetchone()
+        if not row: return ''
+        key=app.extensions['seo_secrets']['decrypt'](row[0])
+        return key if KEY_RE.fullmatch(key) else ''
+    except Exception:
+        return ''
+
+
 def _indexnow_config(app, conn):
+    if 'seo_secrets' in app.extensions:
+        s=_site(conn)
+        return s.get('indexnow')=='1' and s.get('enabled')=='1', _stored_indexnow_key(app,conn), s['indexnow_endpoint']
     key = os.getenv("INDEXNOW_KEY", "").strip()
     endpoint = os.getenv("INDEXNOW_ENDPOINT", "https://api.indexnow.org/indexnow").strip()
     enabled = _bool("INDEXNOW_ENABLED") and _site(conn).get("indexnow") == "1"
@@ -158,12 +176,37 @@ def register(app, db, require_admin, product_view):
         if fail: return fail
         data = request.get_json(silent=True) or {}; c = db()
         try:
-            vals = {"site_title": str(data.get("site_title") or "").strip()[:200], "site_description": str(data.get("site_description") or "").strip()[:500]}
+            if not isinstance(data,dict): raise ValueError('SEO配置必须是对象')
+            vals = {}
+            for field,limit in [('site_title',200),('site_description',500)]:
+                if field in data:
+                    if not isinstance(data[field],str): raise ValueError('SEO文本字段必须是字符串')
+                    vals[field]=data[field].strip()[:limit]
             if "site_canonical" in data: vals["site_canonical"] = _validate_canonical(data.get("site_canonical"), allow_empty=False)
             for key in ("enabled", "indexnow"):
-                if key in data: vals[key] = "1" if bool(data[key]) else "0"
-            for k, v in vals.items(): c.execute("INSERT INTO seo_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, v))
-            c.commit(); return jsonify(ok=True, seo=_site(c))
+                if key in data:
+                    if not isinstance(data[key],bool): raise ValueError('SEO开关必须是布尔值')
+                    vals[key] = "1" if data[key] else "0"
+            if 'seo_secrets' in app.extensions:
+                if 'indexnow_endpoint' in data:
+                    if not isinstance(data['indexnow_endpoint'],str) or data['indexnow_endpoint'] not in ENDPOINTS: raise ValueError('IndexNow端点仅允许官方HTTPS地址')
+                    vals['indexnow_endpoint']=data['indexnow_endpoint']
+                old_key=_stored_indexnow_key(app,c)
+                if 'clear_indexnow_key' in data and not isinstance(data['clear_indexnow_key'],bool): raise ValueError('清除密钥开关必须是布尔值')
+                supplied=data.get('indexnow_key','')
+                if not isinstance(supplied,str): raise ValueError('IndexNow密钥必须为字符串')
+                if supplied and not KEY_RE.fullmatch(supplied): raise ValueError('IndexNow密钥须为8至128位字母、数字或连字符')
+                new_key='' if data.get('clear_indexnow_key') else (supplied or old_key)
+                if vals.get('indexnow',_site(c).get('indexnow'))=='1' and not new_key: raise ValueError('请先填写IndexNow密钥，缺失时不能启用')
+                if supplied or data.get('clear_indexnow_key'):
+                    vals['indexnow_key_enc']=app.extensions['seo_secrets']['encrypt'](new_key) if new_key else ''
+            c.execute('BEGIN IMMEDIATE')
+            try:
+                for k, v in vals.items(): c.execute("INSERT INTO seo_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, v))
+                c.commit()
+            except Exception:
+                c.rollback(); raise
+            return jsonify(ok=True, seo=_site(c))
         except ValueError as e:
             return jsonify(ok=False, error=str(e)), 400
 
@@ -188,7 +231,8 @@ def register(app, db, require_admin, product_view):
     def seo_admin_page():
         _, fail = _admin_result(require_admin)
         if fail: return fail
-        return render_template("seo_admin.html", seo=_site(db()))
+        if not session.get('csrf'): session['csrf']=secrets.token_urlsafe(32)
+        return render_template("seo_admin.html", seo=_site(db()), csrf_value=session['csrf'])
 
     @app.get("/products/<int:entity_id>")
     def seo_product(entity_id):
@@ -245,7 +289,13 @@ def register(app, db, require_admin, product_view):
         if data.get("confirm") != "SUBMIT" or not enabled or not KEY_RE.fullmatch(key) or endpoint not in ENDPOINTS or not _public_https(app): return jsonify(ok=False, error="未满足IndexNow提交条件", preview=preview), 400
         payload = {"host": urlparse(_public_base(app)).hostname, "key": key, "keyLocation": _same_public_url(app, f"/{key}.txt"), "urlList": urls}
         try:
-            response = requests.post(endpoint, json=payload, timeout=10, allow_redirects=False)
+            if 'seo_secrets' in app.extensions:
+                with requests.Session() as transport:
+                    transport.trust_env=False
+                    response=transport.post(endpoint,json=payload,timeout=(3,10),allow_redirects=False,stream=True)
+                    response.close()  # Only status is needed; do not download an unbounded body.
+            else:
+                response = requests.post(endpoint, json=payload, timeout=10, allow_redirects=False)
         except requests.RequestException:
             return jsonify(ok=False, error="IndexNow网络请求失败", preview=preview), 502
         if not 200 <= response.status_code < 300:
