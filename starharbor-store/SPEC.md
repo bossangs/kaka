@@ -37,7 +37,7 @@ payment字段 payment_no,amount_cents,currency；order字段order_no,email。bas
 create_checkout/capture可网络请求；notify验签支付宝本地RSA2，微信本地RSA+AESGCM，PayPal官方verify-webhook-signature。未配置/未启用抛ValueError并绝不能fallback模拟支付。
 回调 POST /api/payments/notify/alipay|wechat|paypal，免csrf但必须验签。同步return不能作为付款依据。支付宝回应纯success，微信JSON SUCCESS，PayPal200。
 
-## 外部API
+## 签名 API
 前缀 /api/v1；headers X-Api-Key, X-Timestamp(Unix秒), X-Nonce(随机16+), X-Signature；HMAC_SHA256(secret, METHOD+'\n'+PATH+'\n'+TIMESTAMP+'\n'+NONCE+'\n'+SHA256(rawbody))。PATH不含query。时间窗300秒；nonce持久化唯一防重放。server用constant-time比较。
 GET /api/v1/products, GET /api/v1/categories；POST /api/v1/orders (同订单payload，另idempotency_key必填，普通商户API创建订单非自动余额扣款)；GET /api/v1/orders/<no>仅所属api_key；POST /api/v1/orders/<no>/checkout同provider。API创建订单仍需真实支付，没余额功能。卡密只在付款后订单payload可见。
 

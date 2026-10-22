@@ -20,7 +20,7 @@ for path in root.rglob('*'):
     if path.suffix.lower() in {'.pyc','.db','.sqlite','.sqlite3','.pem','.key'} or rel.name == '.env': continue
     files.append((rel.as_posix(),path.read_bytes()))
 files.sort()
-required = ['compose.yaml','Dockerfile','.env.example','shop/__init__.py','shop/schema.sql','shop/payments.py','shop/seo.py','templates/index.html','templates/admin.html','docs/INSTALL.md','docs/API.md','docs/PAYMENTS.md','docs/SEO.md','docs/EXTENDING.md','docs/TEST-RESULTS.md','shop/bepusdt.py','bepusdt.env.example','docs/BEPUSDT.md','docs/EXTERNAL-SALES.md','examples/signed-request.sh','examples/make_curl_config.py','mail.env.example','shop/mailer.py','shop/mail_worker.py','docs/EMAIL.md','tests/test_mailer.py','tests/test_mail_smtp.py']
+required = ['compose.yaml','Dockerfile','.env.example','shop/__init__.py','shop/schema.sql','shop/payments.py','shop/seo.py','templates/index.html','templates/admin.html','docs/INSTALL.md','docs/API.md','docs/PAYMENTS.md','docs/SEO.md','docs/EXTENDING.md','docs/TEST-RESULTS.md','shop/bepusdt.py','bepusdt.env.example','docs/BEPUSDT.md','examples/signed-request.sh','examples/make_curl_config.py','mail.env.example','shop/mailer.py','shop/mail_worker.py','docs/EMAIL.md','tests/test_mailer.py','tests/test_mail_smtp.py']
 names = {name for name,_ in files}
 missing = set(required) - names
 if missing: raise SystemExit('不完整，未打包：'+', '.join(sorted(missing)))
