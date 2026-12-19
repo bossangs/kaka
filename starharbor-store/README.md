@@ -4,6 +4,14 @@
 
 **只参考功能，不复制站点。** 本项目从零实现，没有把 Dujiao-Next 源码或主题打包交付。深海蓝、薄荷绿、暖白的页面视觉、前后台操作流程、Flask/SQLite 后端与接口均独立编写。两个参考链接只用于理解分类、查单和交付体验。详见 [原创设计说明](docs/DESIGN.md)。
 
+## 服务器一键安装
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/bossangs/kaka/main/starharbor-store/scripts/install.sh)
+```
+
+输入域名和管理员邮箱，自动装 Docker、Caddy、HTTPS 并启动，详见 [安装文档](docs/INSTALL.md)。
+
 ## 先在本机运行
 
 只需 Docker Engine + Compose V2，建议至少 2 核 / 2GB 内存。首次构建需联网下载基础镜像与容器内的 Python 依赖，不要求宿主机安装 Python、Node.js 或数据库。

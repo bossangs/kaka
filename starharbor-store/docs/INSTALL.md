@@ -1,5 +1,24 @@
 # STARHARBOR 安装与首次上线
 
+## 0. 一键安装（推荐）
+
+新服务器（Debian/Ubuntu/CentOS/Rocky/Alma，root，至少 2 核 2GB）。先把域名 A 记录解析到服务器 IP，云厂商安全组放行 80/443，然后执行：
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/bossangs/kaka/main/starharbor-store/scripts/install.sh)
+```
+
+按提示输入域名和管理员邮箱即可：脚本会自动安装 Docker、拉代码、生成随机密钥、启动商城、安装 Caddy 并申请 HTTPS 证书、设置 `TRUSTED_PROXY_HOPS=1`，最后打印后台地址和初始密码（只显示一次，也保存在 `.env`）。免交互：
+
+```bash
+DOMAIN=shop.example.com ADMIN_EMAIL=me@example.com bash <(curl -fsSL https://raw.githubusercontent.com/bossangs/kaka/main/starharbor-store/scripts/install.sh)
+```
+
+以后更新（自动先备份再拉取重建）：`bash /opt/starharbor/starharbor-store/scripts/install.sh update`。域名留空则只在本机 127.0.0.1 运行。脚本只会给**已启用**的 ufw/firewalld 放行 80/443，不会主动开启防火墙；已有 Caddy 站点时只追加新站块并先备份 Caddyfile。
+
+下文是手动安装的详细步骤，一键安装出问题时对照排查。
+
+
 本文仅用于已授权主机；将 `/opt/starharbor`、`shop.example.com` 换成自己的值。不要公开真实 IP、域名、凭据、`.env` 或数据库内容。
 
 ## 1. 边界
