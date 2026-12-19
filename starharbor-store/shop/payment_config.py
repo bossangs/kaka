@@ -33,6 +33,16 @@ SPECS = {
     "bepusdt": {"name":"USDT · TRC20", "fields":[
         ("BEPUSDT_API_URL","API 地址",False,True,"url","HTTPS 网关；拒绝私网、本机和重定向"),
         ("BEPUSDT_API_TOKEN","API Token",True,True,"string","BEpusdt API Token"),]},
+    "epay": {"name":"易支付 EPay", "fields":[
+        ("EPAY_GATEWAY","网关地址",False,True,"epay_url","易支付站点根地址，如 https://pay.example.com（自动拼接 submit.php / mapi.php）"),
+        ("EPAY_PID","商户 ID",False,True,"string","易支付商户号 pid"),
+        ("EPAY_KEY","商户密钥",True,True,"string","易支付商户密钥（MD5 签名用）"),
+        ("EPAY_TYPES","启用的子方式",False,True,"multi","勾选要在结账页展示的支付方式"),
+        ("EPAY_MODE","下单方式",False,False,"choice","submit=跳转收银台（默认）；mapi=服务端下单并展示二维码"),]},
+}
+FIELD_OPTIONS = {
+    "EPAY_TYPES": [["alipay","支付宝"],["wxpay","微信支付"],["qqpay","QQ 钱包"],["bank","云闪付/网银"],["jdpay","京东支付"],["usdt","USDT"]],
+    "EPAY_MODE": [["submit","跳转收银台 submit.php"],["mapi","接口下单 mapi.php"]],
 }
 
 
@@ -99,6 +109,15 @@ def validate(key, value):
     if not spec: raise ValueError("未知配置字段")
     typ=spec[4]
     if typ=="url": return _endpoint(value,key)
+    if typ=="epay_url":
+        from .netguard import check_url, BlockedDestination
+        try: return check_url(value).rstrip("/")
+        except BlockedDestination as exc: raise ValueError(f"{key}：{exc}") from None
+    if typ in ("multi","choice"):
+        allowed={o[0] for o in FIELD_OPTIONS.get(key,[])}
+        parts=[x.strip() for x in value.split(",") if x.strip()]
+        if not parts or any(x not in allowed for x in parts) or (typ=="choice" and len(parts)!=1): raise ValueError(f"{key} 选项不合法")
+        return ",".join(dict.fromkeys(parts))
     if typ=="v3_key" and len(value.encode()) != 32: raise ValueError("WECHAT_API_V3_KEY 必须为 32 字节")
     if typ in ("pem_private","pem_public"):
         try:
@@ -128,6 +147,12 @@ def status():
         if vals is None: vals={(p,k):runtime_value(k) for p,x in SPECS.items() for k,*_ in x["fields"]}
         ok,missing=configured(provider,vals)
         enabled=vals.get((provider,"__enabled"),"false").lower()=="true"
+        if provider=="epay" and ok:
+            # Each enabled EPay sub-type is its own storefront channel (epay_alipay, epay_wxpay ...).
+            labels=dict(FIELD_OPTIONS["EPAY_TYPES"])
+            for sub in [x for x in vals.get((provider,"EPAY_TYPES"),"").split(",") if x in labels]:
+                result.append({"id":"epay_"+sub,"name":"易支付 · "+labels[sub],"enabled":enabled,"configured":True,"missing":[],"group":"epay","method":sub})
+            continue
         result.append({"id":provider,"name":spec["name"],"enabled":enabled and ok,"configured":ok,"missing":missing})
     return result
 
@@ -144,6 +169,7 @@ def register(app, services):
             fields=[]
             for key,label,secret,required,typ,help_text in spec["fields"]:
                 present=bool(vals.get((provider,key),"")); item={"key":key,"label":label,"secret":secret,"value":None if secret else vals.get((provider,key),""),"configured":present,"required":required,"type":typ,"help":help_text}
+                if key in FIELD_OPTIONS: item["options"]=FIELD_OPTIONS[key]
                 fields.append(item)
             channels.append({"id":provider,"name":spec["name"],"enabled":enabled and ok,"configured":ok,"fields":fields})
         return success(channels=channels)

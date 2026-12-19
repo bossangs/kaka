@@ -40,6 +40,45 @@ def register(app, services):
           'recharges':[dict(x) for x in db().execute('SELECT id,recharge_no,amount_cents,status,note,created_at FROM wallet_recharges WHERE user_id=? ORDER BY id DESC LIMIT 100',(uid,))]}
     def card_code(): return 'KAKA-' + secrets.token_urlsafe(24).upper()
 
+    def credit(conn, uid, amount_cents, kind, reference):
+        """Idempotent ledger credit (reference is UNIQUE). Returns the new balance or None if already applied."""
+        if conn.execute('SELECT 1 FROM wallet_ledger WHERE reference=?',(reference,)).fetchone(): return None
+        acct=ensure_account(conn,uid); newbal=acct['balance_cents']+amount_cents
+        if newbal>MAX_BALANCE or newbal<0: fail('余额超出允许范围',409)
+        now=utc()
+        conn.execute('UPDATE wallet_accounts SET balance_cents=?,updated_at=? WHERE user_id=?',(newbal,now,uid))
+        conn.execute('INSERT INTO wallet_ledger(user_id,kind,amount_cents,balance_after_cents,reference,created_at) VALUES(?,?,?,?,?,?)',(uid,kind,amount_cents,newbal,reference,now))
+        return newbal
+    def debit(conn, uid, amount_cents, reference):
+        if amount_cents<=0 or conn.execute('SELECT 1 FROM wallet_ledger WHERE reference=?',(reference,)).fetchone(): return None
+        acct=ensure_account(conn,uid)
+        if acct['balance_cents']<amount_cents: fail('余额不足',402)
+        newbal=acct['balance_cents']-amount_cents; now=utc()
+        conn.execute('UPDATE wallet_accounts SET balance_cents=?,updated_at=? WHERE user_id=?',(newbal,now,uid))
+        conn.execute('INSERT INTO wallet_ledger(user_id,kind,amount_cents,balance_after_cents,reference,created_at) VALUES(?,?,?,?,?,?)',(uid,'payment',-amount_cents,newbal,reference,now))
+        return newbal
+    def create_topup(uid, email_address, amount_cents, api_key_id=None):
+        """A top-up is an item-less order paid through any enabled channel; on payment it credits the wallet."""
+        token=secrets.token_urlsafe(32); no='SH'+datetime.now(timezone.utc).strftime('%Y%m%d')+secrets.token_hex(6).upper()
+        with transaction() as conn:
+            oid=conn.execute("INSERT INTO orders(order_no,user_id,api_key_id,email,lookup_hash,order_token_hash,status,total_cents,notes,created_at,expires_at) VALUES(?,?,?,?,?,?,'pending',?,?,?,?)",(no,uid,api_key_id,email_address,None,digest(token),amount_cents,'钱包充值',utc(),utc(app.config['ORDER_TTL']))).lastrowid
+            conn.execute('INSERT INTO wallet_topups(order_id,user_id,amount_cents,created_at) VALUES(?,?,?,?)',(oid,uid,amount_cents,utc()))
+        return no, token
+    def settle_topup(conn, row):
+        top=conn.execute('SELECT * FROM wallet_topups WHERE order_id=?',(row['id'],)).fetchone()
+        if not top: return False
+        credit(conn, top['user_id'], top['amount_cents'], 'recharge', 'topup:'+str(row['id']))
+        conn.execute("UPDATE orders SET status='fulfilled',paid_at=? WHERE id=?",(utc(),row['id']))
+        return True
+    ns.update(wallet_credit=credit, wallet_debit=debit, wallet_create_topup=create_topup, wallet_settle_topup=settle_topup, wallet_ensure_account=ensure_account)
+
+    @app.post('/api/wallet/topups')
+    def topup_create():
+        rate_limit('wallet-topup', 20); user=require_user(); data=body()
+        a=amount(data.get('amount_cents'))
+        no,token=create_topup(user['id'], user['email'], a)
+        return success(order=ns['order_view'](ns['order_by_no'](no)), order_token=token)
+
     @app.get('/api/wallet')
     def wallet_get():
         user=require_user()
@@ -84,6 +123,7 @@ def register(app, services):
         with transaction() as conn:
             row=conn.execute('SELECT * FROM orders WHERE id=?',(row['id'],)).fetchone()
             if row['total_cents'] <= 0: fail('零元订单无需使用余额支付',409)
+            if conn.execute('SELECT 1 FROM wallet_topups WHERE order_id=?',(row['id'],)).fetchone(): fail('充值订单不能用余额支付',409)
             if conn.execute("SELECT 1 FROM payments WHERE order_id=? AND provider!='wallet' AND status NOT IN ('failed','cancelled','expired')",(row['id'],)).fetchone(): fail('订单存在外部支付记录，不能改用余额',409)
             if row['status'] in ('paid','fulfilled'): return success(order=ns['order_view'](row,True),idempotent=True)
             if row['status'] != 'pending' or row['expires_at']<=utc(): fail('订单已过期或不可支付',409)

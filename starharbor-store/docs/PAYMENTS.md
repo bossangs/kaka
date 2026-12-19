@@ -24,6 +24,19 @@ Native 请求使用商户私钥生成 `WECHATPAY2-SHA256-RSA2048` Authorization�
 
 服务端 OAuth 2.0 后创建 Orders v2，approval redirect 的 return URL 为前台 `/?payment_no=...`，取消 URL 为 `/?payment_cancelled=1`；capture 必须由服务端根据保存的 `provider_order_id` 完成。PayPal 仅使用 USD。后端全程以 CNY 分保存，调用 `quote("paypal", total_cny_cents)`：`PAYPAL_CNY_PER_USD` 为每美元对应 CNY，使用 `Decimal` 半入（ROUND_HALF_UP），不足 1 美分拒绝。Webhook 使用 PayPal `verify-webhook-signature` 官方接口，网络失败或非 `SUCCESS` 拒绝；只接受 `PAYMENT.CAPTURE.COMPLETED`，并匹配 invoice/custom payment no、金额和币种。
 
+## 易支付（EPay）
+
+后台「设置 → 支付渠道 → 易支付 EPay」填写网关根地址（如 `https://pay.example.com`，自动拼接 `submit.php` / `mapi.php`，只允许公网 http/https）、商户 ID（pid）、商户密钥，并勾选要展示的子方式（支付宝 `alipay`、微信 `wxpay`、QQ 钱包 `qqpay`、云闪付 `bank`、京东 `jdpay`、USDT `usdt`）。每个子方式在结账页单独显示为 `epay_<type>` 渠道。
+
+* 签名：除 `sign`、`sign_type` 和空值外的参数按键名升序拼成 `k=v&k=v`（原值，不 URL 编码），末尾直接拼接商户密钥后 MD5，小写十六进制。
+* 下单方式：`submit`（默认）跳转 `submit.php` 收银台；`mapi` 由服务端 POST `mapi.php`，返回 `qrcode` 时展示二维码，返回 `payurl` 时跳转。
+* 异步通知：`/api/payments/notify/epay`（GET/POST）。验签、核对 pid、金额与币种、以 `trade_no` 作为事件号去重，`trade_status=TRADE_SUCCESS` 才入账，成功应答纯文本 `success`。重复通知幂等。
+* 未与真实易支付平台联调；不同易支付分支的子方式代码可能不同，上线前请用小额订单验证。
+
+## 钱包在线充值与对接商户预存款
+
+登录用户可在「余额钱包 → 在线充值」输入金额，系统生成一张无商品的充值订单，结账页列出全部已启用渠道（支付宝、微信、PayPal、USDT、易支付）；支付回调验签成功后按订单号幂等入账（账本 `recharge`，引用 `topup:<订单ID>`）。充值订单不能用余额支付。对接商户可通过 `POST /api/v1/balance/topup` 走同一流程为预存款充值。
+
 ## 测试与联调边界
 
 `tests/test_payments.py` 使用本地生成的 RSA 密钥、RSA 签名、AES-GCM payload 和网络 mock；PayPal mock 不联网，并覆盖失败验签、金额不匹配、时间窗和配置缺失。已实现协议级测试，但**尚未使用真实商户凭据进行生产联调**；上线前应由商户配置正式密钥、官方 HTTPS 回调 URL，并在沙箱/商户测试环境验证完整重试与幂等流程。

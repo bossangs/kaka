@@ -43,8 +43,8 @@ def register(app, services):
             'products': conn.execute('SELECT count(*) FROM products WHERE active=1').fetchone()[0],
             'available_cards': conn.execute("SELECT count(*) FROM cards WHERE status='available'").fetchone()[0],
         }
-        all_products = [product_view(p) for p in conn.execute('SELECT * FROM products WHERE active=1')]
-        return success(stats=stats, recent_orders=[order_view(r) for r in conn.execute('SELECT * FROM orders ORDER BY id DESC LIMIT 8')], low_stock=[p for p in all_products if p['stock'] < 5])
+        all_products = services.namespace['product_views'](conn.execute('SELECT * FROM products WHERE active=1'))
+        return success(stats=stats, recent_orders=services.namespace['order_views'](conn.execute('SELECT * FROM orders ORDER BY id DESC LIMIT 8')), low_stock=[p for p in all_products if p['stock'] < 5])
 
     @app.route('/api/admin/categories', methods=['GET', 'POST'])
     @app.route('/api/admin/categories/<int:category_id>', methods=['PUT', 'DELETE'])
@@ -57,14 +57,21 @@ def register(app, services):
                 if conn.execute('SELECT 1 FROM products WHERE category_id=?', (category_id,)).fetchone(): fail('分类仍有商品，请先调整分类', 409)
                 conn.execute('DELETE FROM categories WHERE id=?', (category_id,)); audit('category.delete', category_id)
             return success()
-        data = body(); name = text(data.get('name', ''), 80); slug = text(data.get('slug', ''), 80)
-        if not name or not re.fullmatch(r'[a-z0-9-]{1,80}', slug): fail('名称必填，slug只允许小写英文、数字和连字符')
+        data = body(); name = text(data.get('name', ''), 80)
+        if not name: fail('分类名称必填')
+        from . import slugs
+        keep = request.method == 'PUT' and 'slug' not in data
+        requested = '' if keep else slugs.clean_input(data.get('slug', ''))
         with transaction() as conn:
             if category_id:
-                if not conn.execute('SELECT 1 FROM categories WHERE id=?', (category_id,)).fetchone(): fail('分类不存在', 404)
-                conn.execute('UPDATE categories SET name=?,slug=? WHERE id=?', (name, slug, category_id))
+                current_row = conn.execute('SELECT slug FROM categories WHERE id=?', (category_id,)).fetchone()
+                if not current_row: fail('分类不存在', 404)
+                conn.execute('UPDATE categories SET name=? WHERE id=?', (name, category_id))
+                if not keep: slugs.assign(conn, 'category', category_id, requested, name)
             else:
-                category_id = conn.execute('INSERT INTO categories(name,slug,created_at) VALUES(?,?,?)', (name, slug, utc())).lastrowid
+                category_id = conn.execute('INSERT INTO categories(name,slug,created_at) VALUES(?,?,?)', (name, slugs.placeholder(), utc())).lastrowid
+                slugs.assign(conn, 'category', category_id, requested, name)
+                conn.execute('DELETE FROM slug_redirects WHERE entity=? AND target_id=?', ('category', category_id))
             audit('category.save', category_id)
         return success(category=dict(db().execute('SELECT * FROM categories WHERE id=?', (category_id,)).fetchone()))
 
@@ -72,7 +79,7 @@ def register(app, services):
     @app.route('/api/admin/products/<int:product_id>', methods=['PUT', 'DELETE'])
     def admin_products(product_id=None):
         require_admin()
-        if request.method == 'GET': return success(items=[product_view(row) for row in db().execute('SELECT * FROM products ORDER BY id DESC')])
+        if request.method == 'GET': return success(items=services.namespace['product_views'](db().execute('SELECT * FROM products ORDER BY id DESC')))
         with transaction() as conn:
             old = conn.execute('SELECT * FROM products WHERE id=?', (product_id,)).fetchone() if product_id else None
             if product_id and not old: fail('商品不存在', 404)
@@ -93,11 +100,17 @@ def register(app, services):
             if not isinstance(active, (bool, int)) or active not in (0, 1): fail('上架状态不合法')
             if not name or kind not in ('auto', 'manual') or not re.fullmatch(r'#[a-fA-F0-9]{6}', accent): fail('名称、交付类型或颜色不合法')
             if old and kind != old['delivery_type'] and (conn.execute('SELECT 1 FROM order_items WHERE product_id=?', (product_id,)).fetchone() or conn.execute('SELECT 1 FROM cards WHERE product_id=?', (product_id,)).fetchone()): fail('已有卡密或订单的商品不能改变交付类型', 409)
+            from . import slugs
+            keep_slug = bool(old) and 'slug' not in data
+            requested_slug = '' if keep_slug else slugs.clean_input(data.get('slug', ''))
             values = (name, description, price, kind, category_id, stock if kind == 'manual' else 0, accent, badge, int(active))
             if product_id:
                 conn.execute('UPDATE products SET name=?,description=?,price_cents=?,delivery_type=?,category_id=?,stock=?,accent=?,badge=?,active=? WHERE id=?', values + (product_id,))
+                if not keep_slug: slugs.assign(conn, 'product', product_id, requested_slug, name)
             else:
-                product_id = conn.execute('INSERT INTO products(name,description,price_cents,delivery_type,category_id,stock,accent,badge,active,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)', values + (utc(),)).lastrowid
+                product_id = conn.execute('INSERT INTO products(name,description,price_cents,delivery_type,category_id,stock,accent,badge,active,slug,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)', values + (slugs.placeholder(), utc())).lastrowid
+                slugs.assign(conn, 'product', product_id, requested_slug, name)
+                conn.execute('DELETE FROM slug_redirects WHERE entity=? AND target_id=?', ('product', product_id))
             audit('product.save', product_id)
         return success(product=product_view(db().execute('SELECT * FROM products WHERE id=?', (product_id,)).fetchone()))
 
@@ -122,7 +135,7 @@ def register(app, services):
         require_admin(); status = request.args.get('status', '')
         sql, args = 'SELECT * FROM orders', []
         if status: sql += ' WHERE status=?'; args.append(status)
-        return success(items=[order_view(row, True) for row in db().execute(sql + ' ORDER BY id DESC LIMIT 500', args)])
+        return success(items=services.namespace['order_views'](db().execute(sql + ' ORDER BY id DESC LIMIT 500', args), True))
 
     @app.post('/api/admin/orders/<no>/fulfill')
     def manual_fulfill(no):
@@ -131,7 +144,8 @@ def register(app, services):
         with transaction() as conn:
             row = order_by_no(no)
             if row['status'] != 'paid': fail('只有已支付待发货订单可手工交付', 409)
-            lines = conn.execute("SELECT * FROM order_items WHERE order_id=? AND delivery_type='manual'", (row['id'],)).fetchall()
+            # Lines already delivered (e.g. by an upstream supplier) are skipped; the rest get this content.
+            lines = conn.execute("SELECT * FROM order_items i WHERE i.order_id=? AND i.delivery_type='manual' AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.order_id=i.order_id AND d.product_id=i.product_id)", (row['id'],)).fetchall()
             if not lines: fail('没有待手工交付商品', 409)
             for line in lines:
                 delivery_id = conn.execute('INSERT INTO deliveries(order_id,product_id,product_name,content_enc,delivery_type,created_at) VALUES(?,?,?,?,?,?)', (row['id'], line['product_id'], line['name'], encrypt(content), 'manual', utc())).lastrowid
@@ -139,6 +153,8 @@ def register(app, services):
                 enqueue(conn, delivery_id)
                 from .notifications import enqueue_delivery
                 enqueue_delivery(conn, delivery_id)
+            try: conn.execute("UPDATE upstream_jobs SET status='done',note='管理员人工交付',updated_at=? WHERE order_id=? AND status IN ('pending','failed','waiting')", (utc(), row['id']))
+            except sqlite3.OperationalError: pass
             conn.execute("UPDATE orders SET status='fulfilled' WHERE id=?", (row['id'],)); audit('order.fulfill', no)
         return success(order=order_view(order_by_no(no), True))
 

@@ -264,6 +264,10 @@ def _checkout_paypal(payment: Mapping[str, Any], order: Mapping[str, Any], base_
 
 
 def create_checkout(provider: str, payment: dict, order: dict, base_url: str) -> dict[str, Any]:
+    if provider.startswith("epay_"):
+        from . import epay
+        from flask import has_request_context, request
+        return epay.create_checkout(provider, payment, order, base_url, request.remote_addr if has_request_context() else "")
     if provider == "bepusdt":
         from . import bepusdt
         return bepusdt.create_checkout(payment, order, base_url)

@@ -120,6 +120,9 @@ dig +short A shop.example.com; dig +short AAAA shop.example.com
 
 Nginx 不是把片段复制过去：必须实际安装、用 certbot/ACME 获取证书、配置证书路径、`nginx -t`、启用并验证续期。切域名还要同步 DNS、TLS、支付官方回调和邮件链接。
 
+
+**反向代理与真实访客 IP**：经 Caddy/Nginx 访问时，在 `.env` 设置 `TRUSTED_PROXY_HOPS=1` 并重建容器，登录、下单、查单等按 IP 限流才会按真实访客计算（否则所有访客共享代理 IP 的额度，高峰期会互相影响）。应用端口直接暴露公网时保持 `0`，以免伪造 `X-Forwarded-For` 绕过限流。
+
 ## 6. 验收
 
 上线前保持支付、邮件、Telegram、SEO 关闭并完成测试流程；不要 `BIND_ADDRESS=0.0.0.0` 或 `docker compose down -v`。检查 `docker compose ps`、health、shop/mailer 日志、磁盘和证书。任何升级、迁移、域名或密钥变更先做一致性备份。

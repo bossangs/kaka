@@ -2,6 +2,33 @@
 
 目标是把代码、数据库、卡密、余额、充值记录、后台设置及密钥一起搬走，而不是只复制网页。以下 `/opt/starharbor`、`shop.example.com`、`user@target` 都是占位符。命令分为**旧服务器**和**新服务器**执行，不要把两端的变量混用。
 
+## 0. 推荐方式：后台「系统管理 / 搬家」面板
+
+v2.0 起，超级管理员（`.env` 中 `ADMIN_EMAIL` 对应的管理员）可以在后台「系统管理 / 搬家」完成大部分搬家工作，命令行步骤（第 1–8 节）保留为备用方案。
+
+**一键备份**：生成 SQLite 一致性快照（backup API，不停机）+ `data/uploads/`（如有）+ 清单 `manifest.json`（格式、版本、每个文件 sha256、根密钥指纹）。可选备份密码：密码经 scrypt 派生后用 Fernet 加密为 `.shbk`，未设密码为 `.zip`。备份保存在数据卷 `backups/`（不在 static 目录，无法被公开访问）；下载需管理员会话 + 5 分钟一次性链接。可设置自动备份间隔与保留份数。
+
+**一键恢复**：浏览器按 512 KB 分块上传（可断点续传），服务端校验整包 sha256、格式与版本、清单内每个文件的 sha256、数据库 `integrity_check`，并确认备份里存在当前 `ADMIN_EMAIL` 管理员；通过后**先自动备份当前数据**，再用 backup API 覆盖数据库、自动补齐新版本表结构，最后清除会话要求重新登录。
+
+> 支付、通知、SEO、上游凭据等后台配置在数据库里用 `APP_SECRET_KEY` 加密。新服务器必须沿用旧 `.env` 中相同的 `APP_SECRET_KEY` 和 `ADMIN_EMAIL`；面板会对比根密钥指纹，不一致时提示这些配置需要重新填写。
+
+**换域名**：输入新地址 → 「连通性自检」请求 `新地址/health` → 保存后覆盖 `PUBLIC_BASE_URL`（存于数据库，可一键恢复使用 `.env` 值）。sitemap、canonical、JSON-LD 与支付异步通知地址立即使用新域名；面板同时列出需要人工更新的位置：支付宝/微信/易支付/BEpusdt 授权域名与回调白名单、PayPal Webhook、下游对接商户的货源地址、上游的 IP 白名单、站长平台与反向代理证书。
+
+**迁移向导**：显示版本、数据库与备份占用、磁盘剩余、各表行数、健康检查，以及新服务器安装命令：
+
+```bash
+curl -fsSL https://get.docker.com | sh
+cd /opt/starharbor-store          # 解压源码包后进入目录
+# 复制旧服务器的 .env（保留 APP_SECRET_KEY 与 ADMIN_EMAIL）
+chmod 600 .env
+docker compose up -d --build
+curl -fsS http://127.0.0.1:8080/health
+```
+
+然后：旧站「立即备份」并下载 → 新站用 `ADMIN_EMAIL` 登录 →「一键恢复」上传 → 重新登录核对 → DNS 指向新服务器并配置证书 →「换域名」自检保存 → 按清单通知支付商户与上下游。
+
+所有面板写操作都需要二次确认并写入审计日志（`system.*`）。
+
 ## 1. 迁移前准备
 
 先读 [安装指南](INSTALL.md)，给新服务器装好 Docker Engine、Compose V2、Git、rsync。准备足够磁盘、SSH 和域名管理权限；提前降低 DNS TTL。不要把正在使用的数据库或 `.env` 发到 GitHub。

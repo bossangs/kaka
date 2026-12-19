@@ -94,6 +94,20 @@ def register(app, services):
         if provider == 'bepusdt': return Response('ok', mimetype='text/plain')
         return success()
 
+    @app.route('/api/payments/notify/epay', methods=['GET', 'POST'])
+    def epay_notification():
+        from . import epay
+        params = request.args.to_dict() if request.method == 'GET' else (request.form.to_dict() or request.args.to_dict())
+        try:
+            event = epay.verify_notification(params)
+        except (ValueError, RuntimeError, KeyError, TypeError):
+            return Response('fail', status=400, mimetype='text/plain')
+        pay = db().execute("SELECT provider FROM payments WHERE payment_no=? AND substr(provider,1,5)='epay_'", (event['payment_no'],)).fetchone()
+        if not pay: return Response('fail', status=404, mimetype='text/plain')
+        if event['status'] == 'succeeded':
+            apply_event(pay['provider'], event)
+        return Response('success', mimetype='text/plain')
+
     @app.post('/api/payments/paypal/return')
     def paypal_return():
         data = body()

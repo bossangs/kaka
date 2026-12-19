@@ -1,5 +1,18 @@
 # 自测结果
 
+## v2.0（hark/optimize-ui 分支）
+
+本地 `python -m pytest -q`：**全部通过**（数字见 PR 描述；本次在沙箱 Python 3.12 虚拟环境运行，未在 Docker 容器内复跑）。新增测试文件：
+
+- `tests/test_optimizations.py`：反向代理真实 IP 限流（`TRUSTED_PROXY_HOPS`）、SEO 分类页自动卡密库存、搜索 `%`/`_` 字面匹配、批量库存与订单序列化、版本化静态资源一年缓存 + gzip、登录失败统一提示。
+- `tests/test_slugs.py`：商品/分类 slug 自动生成、格式与唯一校验、canonical / JSON-LD / sitemap 使用 slug、旧 slug 与旧 ID 链接 301、已有数据库迁移回填。
+- `tests/test_supply_chain.py`：两个应用实例互为上下游（网络 mock 到对方 test client），按星屿 / 异次元 / 萌次元 / 独角四种协议完成「导入 → 买家付款 → 自动向上游采购 → 交付卡密 → 上游扣预存款」；余额不足转人工、不自动重试、手动重试幂等；对接价、可见性、IP 白名单；签名向量；SSRF 拦截（字面内网地址与 DNS 解析到内网）。
+- `tests/test_payments_epay_topup.py`：易支付签名、子方式渠道、跳转参数、通知验签/金额核对/幂等、网关地址校验；钱包通过支付渠道充值且只入账一次。
+- `tests/test_system_panel.py`：加密备份、一次性下载令牌、分块上传恢复（含错误密码、篡改包、sha256 不符）、恢复前自动备份与强制重新登录、换域名自检与 sitemap/canonical 更新、仅超级管理员可用。
+
+前台与后台截图（390px 手机与 1366px 桌面）由 headless Chromium 生成，并脚本检查了 360/412/430px 无横向滚动、主要触控目标 ≥44px。
+
+
 ## 已通过
 
 本次公开版本完整回归：**171 passed in 37.98s**，其中新增 17 项通用认证与交互式密码重置测试。测试在禁外网、只读根目录、临时数据库的 Docker 容器执行，没有真实交易。

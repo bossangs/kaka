@@ -22,6 +22,7 @@ CREATE INDEX IF NOT EXISTS idx_cards_order ON cards(order_id);
 CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id);
 CREATE INDEX IF NOT EXISTS idx_orders_api ON orders(api_key_id);
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status,expires_at);
+CREATE INDEX IF NOT EXISTS idx_payments_provider_txn ON payments(provider,provider_transaction_id);
 
 CREATE TABLE IF NOT EXISTS delivery_emails(id INTEGER PRIMARY KEY,delivery_id INTEGER NOT NULL UNIQUE REFERENCES deliveries(id),status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','sending','sent','failed')),attempts INTEGER NOT NULL DEFAULT 0,next_attempt INTEGER NOT NULL DEFAULT 0,lease_until INTEGER NOT NULL DEFAULT 0,message_id TEXT NOT NULL UNIQUE,last_error TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL,sent_at TEXT);
 CREATE INDEX IF NOT EXISTS idx_delivery_emails_due ON delivery_emails(status,next_attempt,lease_until);

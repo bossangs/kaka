@@ -38,6 +38,12 @@ class Runtime:
             try: yield conn; conn.execute('COMMIT')
             except Exception: conn.execute('ROLLBACK'); raise
         def fail(message, status=400): raise APIError(message, status)
+        dummy_hash = generate_password_hash(secrets.token_urlsafe(24))
+        def check_secret(stored, supplied):
+            """Constant-shape password check: always runs one hash so misses are not faster than hits."""
+            if not isinstance(supplied, str) or len(supplied) > 256: supplied = ''
+            ok = check_password_hash(stored or dummy_hash, supplied)
+            return bool(stored) and ok
         def body():
             value = request.get_json(silent=True)
             if not isinstance(value, dict): fail('需要JSON对象')
@@ -71,21 +77,56 @@ class Runtime:
         def shop_info():
             settings = dict(db().execute('SELECT key,value FROM settings').fetchall())
             return {'name': settings.get('name','星屿 STARHARBOR'), 'tagline': settings.get('tagline','让好用的数字服务，即刻抵达。'), 'currency':'CNY'}
-        def product_view(row):
-            value = dict(row)
-            if row['delivery_type'] == 'auto': value['stock'] = db().execute("SELECT count(*) FROM cards WHERE product_id=? AND status='available'", (row['id'],)).fetchone()[0]
-            value['active'] = bool(value['active']); return value
-        def order_view(row, reveal=False):
-            value = {key: row[key] for key in ('order_no','email','status','total_cents','currency','notes','created_at','expires_at','paid_at')}
-            value['items'] = [dict(item) for item in db().execute('SELECT product_id,name,quantity,unit_cents,delivery_type FROM order_items WHERE order_id=? ORDER BY id',(row['id'],))]
-            value['deliveries'] = []
-            if reveal and row['status'] in ('paid','fulfilled'):
-                value['deliveries'] = [dict(item) for item in db().execute('SELECT product_id,product_name,content_enc,delivery_type,created_at FROM deliveries WHERE order_id=? ORDER BY id',(row['id'],))]
-                for item in value['deliveries']:
-                    item['content'] = self.decrypt(item.pop('content_enc'))
-            key = db().execute('SELECT name FROM api_keys WHERE id=?', (row['api_key_id'],)).fetchone() if row['api_key_id'] else None
-            value['source'] = {'type': 'api', 'name': key['name']} if key else {'type': 'web', 'name': '商城前台'}
-            return value
+        def _chunks(values, size=400):
+            values = list(values)
+            for start in range(0, len(values), size): yield values[start:start+size]
+        def card_stock(ids):
+            """Available auto-delivery card counts for many products in one query per chunk."""
+            counts = {}
+            for part in _chunks(sorted(set(ids))):
+                marks = ','.join('?' * len(part))
+                counts.update({r[0]: r[1] for r in db().execute(f"SELECT product_id,count(*) FROM cards WHERE status='available' AND product_id IN ({marks}) GROUP BY product_id", part)})
+            return counts
+        def product_views(rows):
+            rows = list(rows)
+            counts = card_stock(row['id'] for row in rows if row['delivery_type'] == 'auto')
+            out = []
+            for row in rows:
+                value = dict(row)
+                if row['delivery_type'] == 'auto': value['stock'] = counts.get(row['id'], 0)
+                value['active'] = bool(value['active']); out.append(value)
+            return out
+        def product_view(row): return product_views([row])[0]
+        def order_views(rows, reveal=False):
+            """Serialize orders with batched item/delivery/API-key lookups (no per-order N+1 queries)."""
+            rows = list(rows)
+            if not rows: return []
+            ids = [row['id'] for row in rows]
+            items, deliveries, keys = {}, {}, {}
+            for part in _chunks(ids):
+                marks = ','.join('?' * len(part))
+                for item in db().execute(f'SELECT order_id,product_id,name,quantity,unit_cents,delivery_type FROM order_items WHERE order_id IN ({marks}) ORDER BY id', part):
+                    value = dict(item); items.setdefault(value.pop('order_id'), []).append(value)
+            revealed = [row['id'] for row in rows if reveal and row['status'] in ('paid','fulfilled')]
+            for part in _chunks(revealed):
+                marks = ','.join('?' * len(part))
+                for item in db().execute(f'SELECT order_id,product_id,product_name,content_enc,delivery_type,created_at FROM deliveries WHERE order_id IN ({marks}) ORDER BY id', part):
+                    value = dict(item); value['content'] = self.decrypt(value.pop('content_enc'))
+                    deliveries.setdefault(value.pop('order_id'), []).append(value)
+            key_ids = sorted({row['api_key_id'] for row in rows if row['api_key_id']})
+            for part in _chunks(key_ids):
+                marks = ','.join('?' * len(part))
+                keys.update({r['id']: r['name'] for r in db().execute(f'SELECT id,name FROM api_keys WHERE id IN ({marks})', part)})
+            out = []
+            for row in rows:
+                value = {key: row[key] for key in ('order_no','email','status','total_cents','currency','notes','created_at','expires_at','paid_at')}
+                value['items'] = items.get(row['id'], [])
+                value['deliveries'] = deliveries.get(row['id'], [])
+                name = keys.get(row['api_key_id']) if row['api_key_id'] else None
+                value['source'] = {'type': 'api', 'name': name} if name is not None else {'type': 'web', 'name': '商城前台'}
+                out.append(value)
+            return out
+        def order_view(row, reveal=False): return order_views([row], reveal)[0]
         def order_by_no(no):
             row = db().execute('SELECT * FROM orders WHERE order_no=?', (no,)).fetchone()
             if not row: fail('订单不存在', 404)
@@ -137,16 +178,52 @@ class Runtime:
         def integrity(_error): return jsonify(ok=False,error='数据重复或关联记录不合法'),409
         @app.before_request
         def guard():
-            if request.path.startswith('/api/v1/'): authenticate_api()
+            if request.path.startswith('/api/v1/upstream/'): pass  # Dujiao-Next compatible routes verify their own 3-header HMAC
+            elif request.path.startswith('/api/v1/'): authenticate_api()
             elif request.method in ('POST','PUT','PATCH','DELETE') and request.path.startswith('/api/') and not request.path.startswith('/api/payments/notify/'):
                 sent,stored=request.headers.get('X-CSRF-Token',''),session.get('csrf','')
                 if not sent or not stored or not hmac.compare_digest(sent,stored): fail('CSRF令牌无效，请刷新页面',403)
             if request.path.startswith('/api/') or request.path=='/': expire_orders()
+        gzip_cache = {}
+        def static_cache(response):
+            # Versioned assets (?v=<content hash>) are immutable; bare URLs must revalidate.
+            if response.status_code not in (200, 304): return response
+            if request.args.get('v'): response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+            else: response.headers['Cache-Control'] = 'no-cache'
+            if response.status_code != 200 or response.mimetype not in ('text/css','text/javascript','application/javascript','image/svg+xml'): return response
+            response.vary.add('Accept-Encoding')
+            if 'gzip' not in request.headers.get('Accept-Encoding','').lower() or 'Content-Encoding' in response.headers or 'Range' in request.headers: return response
+            response.direct_passthrough = False
+            raw = response.get_data()
+            if len(raw) < 1024 or len(raw) > 2*1024*1024: return response
+            key = hashlib.sha256(raw).hexdigest()
+            packed = gzip_cache.get(key)
+            if packed is None:
+                import gzip as _gzip
+                packed = _gzip.compress(raw, compresslevel=6, mtime=0)
+                if len(gzip_cache) > 64: gzip_cache.clear()
+                gzip_cache[key] = packed
+            response.set_data(packed)
+            response.headers['Content-Encoding'] = 'gzip'
+            if response.headers.get('ETag'): response.headers['ETag'] = response.headers['ETag'].rstrip('"') + '-gz"'
+            return response
         @app.after_request
         def security_headers(response):
             response.headers.update({'X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Referrer-Policy':'strict-origin-when-cross-origin','Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"})
             if request.path.startswith('/api/'): response.headers['Cache-Control']='no-store'
+            elif request.path.startswith('/static/'): response = static_cache(response)
             return response
+        asset_versions = {}
+        def asset_url(name):
+            """Return /static/<name>?v=<content hash> so browsers can cache assets for a year safely."""
+            path = self.root/'static'/name
+            try: stamp = path.stat().st_mtime_ns
+            except OSError: return '/static/' + name
+            cached = asset_versions.get(name)
+            if not cached or cached[0] != stamp:
+                cached = (stamp, hashlib.sha256(path.read_bytes()).hexdigest()[:16]); asset_versions[name] = cached
+            return f'/static/{name}?v={cached[1]}'
+        app.jinja_env.globals['asset_url'] = asset_url
         self.namespace.update(globals())
         self.namespace.update(locals())
         self.namespace.update(encrypt=self.encrypt, decrypt=self.decrypt, datetime=datetime)
@@ -154,6 +231,8 @@ class Runtime:
     def init_database(self):
         with self.app.app_context():
             self.db().execute('PRAGMA journal_mode=WAL'); self.db().executescript((self.root/'shop/schema.sql').read_text())
+            from . import slugs
+            with self.namespace['transaction']() as conn: slugs.ensure_schema(conn)
             with self.namespace['transaction']() as conn:
                 configured = conn.execute('SELECT role FROM users WHERE email=?', (self.admin_email,)).fetchone()
                 if configured is not None:
@@ -168,9 +247,9 @@ class Runtime:
     def seed_demo(self):
         with self.namespace['transaction']() as conn:
             c1=conn.execute('INSERT INTO categories(name,slug,created_at) VALUES(?,?,?)',('数字工具','digital-tools',utc())).lastrowid; c2=conn.execute('INSERT INTO categories(name,slug,created_at) VALUES(?,?,?)',('人工服务','services',utc())).lastrowid
-            samples=[('星屿体验通行证','零元体验：完成结账后即时获取 TEST 卡密，完整体验自动交付流程。',0,'auto',c1,0,'#c4e8d8','免费体验'),('创作工具授权','演示商品：展示数字授权的购买与自动交付，不含真实软件授权。',2900,'auto',c1,0,'#d9e1ef','自动交付'),('云端配置协助','演示商品：付款后由管理员记录配置结果，体验人工服务订单。',6900,'manual',c2,25,'#ecdcc7','人工服务'),('站点启航咨询','零元体验：人工服务示例，结账后由后台填写交付内容。',0,'manual',c2,20,'#d6ddef','人工体验')]
+            samples=[('星屿体验通行证','零元体验：完成结账后即时获取 TEST 卡密，完整体验自动交付流程。',0,'auto',c1,0,'#c4e8d8','免费体验','starharbor-pass'),('创作工具授权','演示商品：展示数字授权的购买与自动交付，不含真实软件授权。',2900,'auto',c1,0,'#d9e1ef','自动交付','creator-license'),('云端配置协助','演示商品：付款后由管理员记录配置结果，体验人工服务订单。',6900,'manual',c2,25,'#ecdcc7','人工服务','cloud-setup'),('站点启航咨询','零元体验：人工服务示例，结账后由后台填写交付内容。',0,'manual',c2,20,'#d6ddef','人工体验','site-launch-consult')]
             for sample in samples:
-                pid=conn.execute('INSERT INTO products(name,description,price_cents,delivery_type,category_id,stock,accent,badge,created_at) VALUES(?,?,?,?,?,?,?,?,?)',sample+(utc(),)).lastrowid
+                pid=conn.execute('INSERT INTO products(name,description,price_cents,delivery_type,category_id,stock,accent,badge,slug,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)',sample+(utc(),)).lastrowid
                 if sample[3]=='auto':
                     for index in range(12):
                         code=f'TEST-STARHARBOR-{pid}-{index+1:03d}'; conn.execute('INSERT INTO cards(product_id,code_enc,code_hash,created_at) VALUES(?,?,?,?)',(pid,self.encrypt(code),digest(code),utc()))

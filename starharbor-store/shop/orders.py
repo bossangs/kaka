@@ -33,6 +33,15 @@ def register(app, services):
         rate_limit('create-order', 30)
         data = body()
         api_key = getattr(g, 'api_key', None)
+        reseller = services.namespace['reseller_account_for_key'](api_key) if api_key is not None and 'reseller_account_for_key' in services.namespace else None
+        if reseller is not None:
+            # 对接商户：按对接价从预存款扣款并立即交付，幂等键 = idempotency_key。
+            services.namespace['reseller_check_ip'](reseller)
+            items = data.get('items')
+            if not isinstance(items, list) or not items or any(not isinstance(i, dict) for i in items): fail('商品明细格式错误')
+            lines = [(number(i.get('product_id'), 1), number(i.get('quantity'), 1, 100)) for i in items]
+            row, again = services.namespace['reseller_buy'](reseller, lines, text(data.get('idempotency_key', ''), 120), data.get('email') or None, data.get('notes', ''))
+            return success(order=order_view(row, True), idempotent=again)
         user = None if api_key else current()
         address = email(data.get('email') or (user['email'] if user else ''))
         lookup = text(data.get('lookup_password', ''), 256)
@@ -90,7 +99,7 @@ def register(app, services):
     @app.get('/api/orders')
     def my_orders():
         user = require_user()
-        return success(items=[order_view(row, True) for row in db().execute('SELECT * FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 200', (user['id'],))])
+        return success(items=services.namespace['order_views'](db().execute('SELECT * FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 200', (user['id'],)), True))
 
     def get_order(no):
         row = order_by_no(no); authorize_order(row)
@@ -104,7 +113,7 @@ def register(app, services):
         data = body()
         row = db().execute('SELECT * FROM orders WHERE order_no=? AND email=?', (str(data.get('order_no', '')), str(data.get('email', '')).strip().lower())).fetchone()
         pwd = data.get('lookup_password', '')
-        if not row or not row['lookup_hash'] or not isinstance(pwd, str) or len(pwd) > 256 or not check_password_hash(row['lookup_hash'], pwd):
+        if not services.namespace['check_secret'](row['lookup_hash'] if row else None, pwd):
             fail('订单号、邮箱或查询密码不匹配', 403)
         token = secrets.token_urlsafe(32)
         db().execute('UPDATE orders SET order_token_hash=? WHERE id=?', (digest(token), row['id']))
@@ -120,6 +129,8 @@ def register(app, services):
         return success(order=order_view(order_by_no(no)))
 
     def fulfill_auto(conn, row):
+        settle = services.namespace.get('wallet_settle_topup')
+        if settle and settle(conn, row): return
         for item in conn.execute("SELECT * FROM order_items WHERE order_id=? AND delivery_type='auto'", (row['id'],)).fetchall():
             cards = conn.execute("SELECT * FROM cards WHERE order_id=? AND product_id=? AND status='reserved' ORDER BY id", (row['id'], item['product_id'])).fetchall()
             if len(cards) != item['quantity']: fail('预留卡密数量异常，拒绝自动交付', 409)
@@ -131,6 +142,8 @@ def register(app, services):
             enqueue_delivery(conn, delivery_id)
             conn.execute("UPDATE cards SET status='delivered' WHERE order_id=? AND product_id=?", (row['id'], item['product_id']))
         manual = conn.execute("SELECT 1 FROM order_items WHERE order_id=? AND delivery_type='manual'", (row['id'],)).fetchone()
+        hook = services.namespace.get('upstream_enqueue')
+        if hook: hook(conn, row)
         from .notifications import enqueue_order
         enqueue_order(conn, row['id'], 'paid')
         conn.execute('UPDATE orders SET status=?,paid_at=? WHERE id=?', ('paid' if manual else 'fulfilled', utc(), row['id']))

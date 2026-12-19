@@ -50,7 +50,7 @@ def register(app, services):
         data = body()
         row = db().execute('SELECT * FROM users WHERE email=?', (str(data.get('email', '')).strip().lower(),)).fetchone()
         pwd = data.get('password', '')
-        if not isinstance(pwd, str) or len(pwd) > 256 or row is None or not check_password_hash(row['password_hash'], pwd):
+        if not services.namespace['check_secret'](row['password_hash'] if row else None, pwd):
             fail('邮箱或密码错误', 401)
         sign_in(row)
         return success(user=user_view(row))

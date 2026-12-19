@@ -19,4 +19,4 @@
 <button>保存站点设置</button><p role="status" id="siteResult"></p></form></section>
 <section><h2>商品 / 分类 Meta</h2><p>仅管理已有实体的搜索展示，不创建商品或分类。</p><form id="entity"><label>实体类型<select name="entity"><option value="product">商品 product</option><option value="category">分类 category</option></select></label><label>实体 ID<input name="id" type="number" min="1" placeholder="ID" required></label><label>标题<input name="title" maxlength="200"></label><label>描述<textarea name="description" maxlength="500"></textarea></label><label>Canonical 相对路径<input name="canonical" placeholder="/products/1"></label><button type="button" id="load">读取</button><button>保存实体 Meta</button></form></section>
 <section><h2>IndexNow URL 预览与提交</h2><p>默认只预览公开首页、上架商品与有效分类，不外发请求。真实提交需要后台开关、验证密钥、公网 HTTPS 与再次确认；本轮测试不会点击真实提交。</p><button id="preview">预览 URL（不外发）</button><button id="submit">确认提交公开 URL</button><pre class="muted" id="result"></pre></section>
-<script src="/static/seo.js"></script></body></html>
+<script src="{{ asset_url('seo.js') }}"></script></body></html>
