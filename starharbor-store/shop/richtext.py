@@ -107,8 +107,14 @@ class _Cleaner(HTMLParser):
             top = self.stack.pop(); self.out.append(f"</{top}>")
             if top == tag: break
 
+    def _last(self):
+        for token in reversed(self.out):
+            if token.strip(): return token
+        return ""
+
     def _break(self):
-        if self.out and not self.out[-1].endswith(("<br>", "</p>", "</li>", "</h2>", "</h3>", "</h4>", "</blockquote>", "</table>", "</ul>", "</ol>", "</pre>", "<hr>")):
+        last = self._last()
+        if last and not last.endswith(("<br>", "</p>", "</li>", "</h2>", "</h3>", "</h4>", "</blockquote>", "</table>", "</ul>", "</ol>", "</pre>", "<hr>", "<p>", "<li>", "<td>", "<th>", "<blockquote>")) and not re.search(r"<(?:td|th)[^>]*>$", last):
             self.out.append("<br>")
 
     # -- parser callbacks --
@@ -174,6 +180,10 @@ class _Cleaner(HTMLParser):
 
     def handle_data(self, data):
         if self.skip or not data: return
+        if "pre" not in self.stack:
+            data = re.sub(r"\s+", " ", data)  # HTML whitespace semantics (source indentation is not content)
+            if data == " " and (not self.out or self._last().endswith(">")) and not self._last().endswith(("</a>", "</strong>", "</b>", "</em>", "</i>", "</u>", "</s>", "</span>", "</code>")):
+                return
         self.out.append(html.escape(self.scrub.text(data), quote=False))
 
     def handle_comment(self, data): pass
@@ -185,6 +195,9 @@ class _Cleaner(HTMLParser):
         while self.stack: self.out.append(f"</{self.stack.pop()}>")
         text = "".join(self.out)
         text = re.sub(r"(?:<br>\s*){3,}", "<br><br>", text)
+        block = r"(?:p|h2|h3|h4|ul|ol|li|table|thead|tbody|tr|blockquote|pre)"
+        text = re.sub(r"(?:\s*<br>)+\s*(<" + block + r"[\s>]|</" + block + r">|<hr>)", r"\1", text)  # no breaks hugging block tags
+        text = re.sub(r"(<" + block + r">|</" + block + r">|<hr>)\s*(?:<br>\s*)+", r"\1", text)
         text = re.sub(r"^(?:\s|<br>)+|(?:\s|<br>)+$", "", text)
         text = re.sub(r"<(p|li|h2|h3|h4|blockquote|strong|b|em|i|u|s|span|code)>(?:\s|&nbsp;|\u00a0)*</\1>", "", text)
         return text.strip()

@@ -266,3 +266,11 @@ def test_downstream_outputs_cleaned_html_with_absolute_pictures(pair):
     p = next(x for x in raw["body"]["items"] if x["id"] == src["id"])
     assert isinstance(p["title"], dict) and isinstance(p["content"], dict) and absolute in p["content"]["zh-CN"]
     assert "<" not in p["description"]["zh-CN"] and p["description"]["zh-CN"].startswith("使用说明")
+
+
+def test_div_layouts_collapse_to_single_breaks():
+    src = ('<div class="g">\n  <div class="c">\n    <span>归属地</span>\n    <div class="v">香港</div>\n  </div>\n'
+           '  <div class="c">\n    <span>卡类型</span>\n    <div class="v">实体 SIM 卡</div>\n  </div>\n</div>\n<h2>标题</h2>\n<div><p>段落 <b>粗</b> 文字</p></div>')
+    out = richtext.sanitize(src)
+    assert out == "<span>归属地</span> <br>香港<br><span>卡类型</span> <br>实体 SIM 卡<h2>标题</h2><p>段落 <b>粗</b> 文字</p>"
+    assert richtext.sanitize("<pre>a\n   b</pre>") == "<pre>a\n   b</pre>"  # whitespace kept inside <pre>
