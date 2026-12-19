@@ -109,15 +109,32 @@ def register(app, services):
 
     @app.post('/api/orders/lookup')
     def lookup_order():
+        """Guest lookup: email + lookup password; order number optional (narrows to one order)."""
         rate_limit('lookup', 12)
         data = body()
-        row = db().execute('SELECT * FROM orders WHERE order_no=? AND email=?', (str(data.get('order_no', '')), str(data.get('email', '')).strip().lower())).fetchone()
+        email = str(data.get('email', '')).strip().lower()
+        order_no = str(data.get('order_no', '') or '').strip().upper()
         pwd = data.get('lookup_password', '')
-        if not services.namespace['check_secret'](row['lookup_hash'] if row else None, pwd):
-            fail('订单号、邮箱或查询密码不匹配', 403)
-        token = secrets.token_urlsafe(32)
-        db().execute('UPDATE orders SET order_token_hash=? WHERE id=?', (digest(token), row['id']))
-        return success(order=order_view(row, True), order_token=token)
+        if not email or not isinstance(pwd, str) or not pwd:
+            fail('请填写下单邮箱和查单密码', 400)
+        check = services.namespace['check_secret']
+        if order_no:
+            rows = db().execute('SELECT * FROM orders WHERE order_no=? AND email=?', (order_no, email)).fetchall()
+        else:
+            # Newest 20 guest orders for this email that have a lookup password; each is checked separately.
+            rows = db().execute('SELECT * FROM orders WHERE email=? AND lookup_hash IS NOT NULL ORDER BY id DESC LIMIT 20', (email,)).fetchall()
+        matched = [row for row in rows if check(row['lookup_hash'], pwd)]
+        if not rows:
+            check(None, pwd)  # same work on a miss, so unknown emails are not faster
+        if not matched:
+            fail('邮箱或查单密码不匹配' if not order_no else '订单号、邮箱或查询密码不匹配', 403)
+        results = []
+        for row in matched:
+            token = secrets.token_urlsafe(32)
+            db().execute('UPDATE orders SET order_token_hash=? WHERE id=?', (digest(token), row['id']))
+            results.append({'order': order_view(row, True), 'order_token': token})
+        db().commit()
+        return success(order=results[0]['order'], order_token=results[0]['order_token'], orders=results)
 
     @app.post('/api/orders/<no>/cancel')
     def cancel_order(no):

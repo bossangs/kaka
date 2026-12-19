@@ -44,11 +44,11 @@
 </section>
 
 <section class="panel-section lookup-panel" id="lookup" aria-labelledby="lookupTitle">
-  <div class="panel-copy"><p class="eyebrow">ORDER RADAR</p><h2 id="lookupTitle">查询你的订单</h2><p>输入订单号、下单邮箱与查单密码，安全查看付款状态和交付内容。</p></div>
+  <div class="panel-copy"><p class="eyebrow">ORDER RADAR</p><h2 id="lookupTitle">查询你的订单</h2><p>输入下单邮箱与查单密码即可查看全部订单（订单号选填），安全查看付款状态和交付内容。</p></div>
   <form id="lookupForm" class="card-form">
-    <label class="field"><span>订单号</span><input name="order_no" required placeholder="如 SH20260101ABCDEF" autocomplete="off" autocapitalize="characters" spellcheck="false"></label>
+    <label class="field field-wide"><span>订单号 <small>（选填）</small></span><input name="order_no" placeholder="不填则查该邮箱的全部订单" autocomplete="off" autocapitalize="characters" spellcheck="false"></label>
     <label class="field"><span>下单邮箱</span><input name="email" type="email" required placeholder="you@example.com" autocomplete="email" inputmode="email"></label>
-    <label class="field field-wide"><span>查单密码</span><input name="lookup_password" type="password" minlength="8" required placeholder="下单时设置，至少 8 位" autocomplete="current-password"></label>
+    <label class="field"><span>查单密码</span><input name="lookup_password" type="password" minlength="8" required placeholder="下单时设置，至少 8 位" autocomplete="current-password"></label>
     <button class="button primary field-wide" type="submit">查询订单</button>
   </form>
   <div id="lookupResult" class="result" aria-live="polite"></div>

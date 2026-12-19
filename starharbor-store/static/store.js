@@ -316,7 +316,16 @@
   $('#checkoutOpen').onclick = openCheckout;
   $('#lookupForm').onsubmit = async event => {
     event.preventDefault(); const button = $('button[type=submit]', event.currentTarget);
-    await withBusy(button, async () => { try { const result = await post('/api/orders/lookup', Object.fromEntries(new FormData(event.currentTarget))); saveOrder(result.order.order_no, result.order_token); renderOrder($('#lookupResult'), result.order, result.order_token); } catch (error) { toast(error.message, 'error'); } });
+    await withBusy(button, async () => { try {
+      const result = await post('/api/orders/lookup', Object.fromEntries(new FormData(event.currentTarget)));
+      const box = $('#lookupResult'); const list = result.orders || [{order: result.order, order_token: result.order_token}];
+      if (list.length === 1) { saveOrder(list[0].order.order_no, list[0].order_token); renderOrder(box, list[0].order, list[0].order_token); return; }
+      box.replaceChildren(); const wrap = el('div', 'orders-list'); box.append(el('p', 'notice', `找到 ${list.length} 个订单，点开查看详情`), wrap);
+      list.forEach(({order, order_token}) => { const row = el('button', 'order-row'); row.type = 'button';
+        row.append(el('span', 'no', order.order_no), el('span', 'status-pill status-' + order.status, statusName(order.status)), el('span', 'meta', `${(order.items || []).map(i => i.name).join('、') || order.notes || '订单'} · ${String(order.created_at).slice(0, 16).replace('T', ' ')}`));
+        row.onclick = () => { saveOrder(order.order_no, order_token); renderOrder(box, order, order_token); box.scrollIntoView({behavior: 'smooth', block: 'start'}); };
+        wrap.append(row); });
+    } catch (error) { toast(error.message, 'error'); } });
   };
   $$('#authDialog [data-auth]').forEach(button => button.onclick = () => {
     S.auth = button.dataset.auth; $$('#authDialog [data-auth]').forEach(item => { item.classList.toggle('active', item === button); item.setAttribute('aria-selected', String(item === button)); });

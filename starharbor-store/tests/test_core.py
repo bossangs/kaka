@@ -356,3 +356,22 @@ def test_delivery_email_queue_auto_manual_disabled_and_admin_retry(client, app, 
     with app.app_context():
         row=app.db().execute('SELECT * FROM notification_queue WHERE id=?',(first,)).fetchone()
         assert row['attempts']==0 and row['status']=='pending' and row['id']==first
+
+
+def test_lookup_by_email_and_password_without_order_no(client):
+    c = client
+    p = seeded(c, "星屿体验通行证")
+    o1, _ = order(c, p["id"], email="multi@example.test", lookup="MultiLookup9Pass")
+    o2, _ = order(c, p["id"], email="multi@example.test", lookup="MultiLookup9Pass")
+    order(c, p["id"], email="multi@example.test", lookup="OtherLookup9Pass")
+    r = c.post("/api/orders/lookup", json={"email": "MULTI@example.test", "lookup_password": "MultiLookup9Pass"}, headers={"X-CSRF-Token": csrf(c)})
+    assert r.status_code == 200
+    nos = {x["order"]["order_no"] for x in r.get_json()["orders"]}
+    assert nos == {o1["order_no"], o2["order_no"]}
+    assert all(x["order_token"] for x in r.get_json()["orders"])
+    bad = c.post("/api/orders/lookup", json={"email": "multi@example.test", "lookup_password": "WrongLookup9Pass"}, headers={"X-CSRF-Token": csrf(c)})
+    assert bad.status_code == 403
+    nomail = c.post("/api/orders/lookup", json={"email": "", "lookup_password": "MultiLookup9Pass"}, headers={"X-CSRF-Token": csrf(c)})
+    assert nomail.status_code == 400
+    one = c.post("/api/orders/lookup", json={"order_no": o1["order_no"].lower(), "email": "multi@example.test", "lookup_password": "MultiLookup9Pass"}, headers={"X-CSRF-Token": csrf(c)})
+    assert one.status_code == 200 and len(one.get_json()["orders"]) == 1
