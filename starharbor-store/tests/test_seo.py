@@ -20,7 +20,7 @@ def test_ssr_escaped_and_jsonld(app):
     assert 'application/ld+json' in html and 'Product' in html
 
 def test_sitemap_only_public_and_robots(app, monkeypatch):
-    c=app.test_client(); xml=c.get('/sitemap.xml').get_data(as_text=True); assert '/products/1' in xml and '/products/2' not in xml and '/categories/1' in xml
+    c=app.test_client(); xml=c.get('/sitemap.xml').get_data(as_text=True); assert '/products/1' in xml and '/products/2' not in xml and '/categories/cat' in xml
     assert 'Disallow: /' in c.get('/robots.txt').get_data(as_text=True)
     monkeypatch.setenv('SEO_INDEXING_ENABLED','true'); assert 'Disallow: /api' in c.get('/robots.txt').get_data(as_text=True)
 

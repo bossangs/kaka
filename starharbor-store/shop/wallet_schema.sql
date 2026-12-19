@@ -9,3 +9,6 @@ CREATE INDEX IF NOT EXISTS idx_wallet_recharges_user ON wallet_recharges(user_id
 CREATE INDEX IF NOT EXISTS idx_wallet_cards_status ON wallet_cards(status);
 CREATE TRIGGER IF NOT EXISTS wallet_ledger_no_update BEFORE UPDATE ON wallet_ledger BEGIN SELECT RAISE(ABORT,'wallet ledger is immutable'); END;
 CREATE TRIGGER IF NOT EXISTS wallet_ledger_no_delete BEFORE DELETE ON wallet_ledger BEGIN SELECT RAISE(ABORT,'wallet ledger is immutable'); END;
+
+CREATE TABLE IF NOT EXISTS wallet_topups(order_id INTEGER PRIMARY KEY REFERENCES orders(id),user_id INTEGER NOT NULL REFERENCES users(id),amount_cents INTEGER NOT NULL CHECK(amount_cents BETWEEN 1 AND 10000000),created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_wallet_topups_user ON wallet_topups(user_id);

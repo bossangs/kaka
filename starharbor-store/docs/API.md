@@ -40,7 +40,10 @@ SHA256_实际请求体字节的小写十六进制
 | `GET /api/v1/products` | 商品、价格和可售库存 |
 | `POST /api/v1/orders` | 创建订单，预留库存 |
 | `GET /api/v1/orders/{order_no}` | 查询所属订单及支付后交付内容 |
-| `POST /api/v1/orders/{order_no}/checkout` | 获取支付宝、微信、PayPal 或 BEpusdt USDT-TRC20 付款入口 |
+| `POST /api/v1/orders/{order_no}/checkout` | 获取支付宝、微信、PayPal、BEpusdt USDT-TRC20 或易支付（`epay_alipay` 等）付款入口 |
+| `GET /api/v1/products/{id}` | 单个商品与实时库存 |
+| `GET /api/v1/orders/{order_no}/cards` | 已交付卡密（逐行） |
+| `GET /api/v1/balance`、`POST /api/v1/balance/topup` | 对接商户预存款（见下文「上下游对接」） |
 
 响应为 `{"ok":true,...}`；错误为 `{"ok":false,"error":"..."}`，同时检查 HTTP 状态码。成功 HTTP 200 不应替代 `ok` 和订单状态检查。
 
@@ -103,3 +106,78 @@ python3 scripts/api_client.py order SH实际订单号
 | 503 | 支付未配置或禁用，改用商户已经启用的渠道 |
 
 只有“创建商城订单”的网络失败可以用**相同幂等键、相同订单内容、新时间戳和 nonce**重试。支付创建超时不是安全重开支付的许可：商城保留原 payment_no，避免远端实际上已受理却被再次创建。创建订单已预留库存，创建订单已预留库存；状态查询属于只读操作，可用新 nonce 重新签名后查询。
+
+## 上下游对接（货源 / 分销）
+
+本站既可以作为**上游**向其他站点供货（后台「对接商户」），也可以作为**下游**从其他站点进货（后台「上游站点」）。所有对接共用同一套核心：对接价（统一折扣或单品定价）、可见商品、IP 白名单、预存款余额扣款、幂等防重复与自动发卡。余额不足时拒单，不会产生待付款订单。
+
+### 下游：别的站从本站进货
+
+1. 后台 →「对接商户」→ 新增，选择对方使用的协议，设置统一对接价（零售价百分比）、是否默认开放全部商品与 IP 白名单。凭据只显示一次。
+2. 「调余额」为对方预存款；对方也可以用 `POST /api/v1/balance/topup` 自助创建充值单，再用 `POST /api/v1/orders/{order_no}/checkout` 选择任一已启用的支付渠道（支付宝、微信、PayPal、USDT、易支付）付款，到账后自动入余额。
+3. 对方按下表填写。网站地址统一填本站根地址（例如 `https://shop.example.com`）。
+
+| 对方系统 | 协议 | 凭据 | 端点 |
+| --- | --- | --- | --- |
+| 星屿 / 自研程序 | 星屿原生 HMAC | API Key + API Secret | `/api/v1/...` |
+| 异次元 acg-faka | 店铺共享兼容 | 商户 ID = `app_id`，商户密钥 = `app_key` | `/shared/authentication/connect`、`/shared/commodity/{items,item,inventory,inventoryState,stock,valuation,trade,query,queryByRequest}` |
+| 萌次元 mcy-shop | OpenApi 兼容 | `Api-Id` = `app_id`，签名密钥 = `app_key` | `/plugin/open-api/{connect,items,item,sku/stock,sku/state,amount,trade}` |
+| 独角数卡 Dujiao-Next | 上游 API 兼容 | Api Key + Api Secret | `/api/v1/upstream/{ping,categories,products,products/:id,orders,orders/:id}` |
+
+供货范围：人民币、无 SKU 的本地商品。自动卡密商品下单即返回卡密；人工商品返回「待发货」，在后台交付后对方查单可取。mcy OpenApi 每个商品输出一个虚拟 SKU（`sku_id` = 商品 ID）。
+
+#### 星屿原生 API（对接商户）
+
+签名与上文「请求签名」完全相同（`X-Api-Key`、`X-Timestamp`、`X-Nonce`、`X-Signature`，300 秒时间窗，nonce 防重放）。对接商户的 key 调用以下接口时返回对接价：
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/v1/products` | 可见商品，含 `supply_price_cents`（对接价）、`retail_price_cents`、`stock` |
+| `GET /api/v1/products/{id}` | 单品详情与实时库存 |
+| `GET /api/v1/balance` | 预存款余额 |
+| `POST /api/v1/balance/topup` | `{"amount_cents":10000}` 创建充值单 |
+| `POST /api/v1/orders` | `{"idempotency_key":"唯一请求号","items":[{"product_id":1,"quantity":1}]}`，按对接价扣余额并立即交付；余额不足 HTTP 402 |
+| `GET /api/v1/orders/{order_no}` | 查单（含交付内容） |
+| `GET /api/v1/orders/{order_no}/cards` | 只取卡密，`cards` 为逐行数组 |
+
+同一 `idempotency_key` 重复提交返回同一订单（`idempotent: true`），不会重复扣款；换了商品或数量则 409。
+
+#### 异次元 acg-faka 签名
+
+POST 表单，公共参数 `app_id` + `sign`，成功 `code=200`，失败 `code=0` + `msg`：
+
+```text
+sign = md5( urldecode( http_build_query( ksort( 去掉 sign 和空字符串后的全部 POST 参数 ) ) ) + "&key=" + app_key )
+```
+
+等价 Python：`hashlib.md5(("&".join(f"{k}={v}" for k, v in sorted(p.items()) if k != "sign" and v != "") + "&key=" + app_key).encode()).hexdigest()`。下单 `trade` 传 `shared_code`（= 商品 ID）、`num`、`request_no`（建议必传，作为幂等号），返回 `tradeNo`、`secret`（卡密）、`delivery_status`。
+
+#### 萌次元 mcy-shop OpenApi 签名
+
+POST 表单，请求头 `Api-Id: app_id`、`Api-Signature: sign`，`sign` 算法同上但**还要去掉数组参数**（与 mcy-shop `Str::generateSignature` 一致）。`trade` 传 `sku_id`、`quantity`、`trade_no`（本站以 `trade_no` 去重），返回 `contents`。
+
+#### 独角数卡 Dujiao-Next 签名
+
+三个请求头：`Dujiao-Next-Api-Key`、`Dujiao-Next-Timestamp`（Unix 秒，允许 ±60 秒）、`Dujiao-Next-Signature`：
+
+```text
+signature = hex( HMAC-SHA256( api_secret, METHOD + "\n" + PATH(不含 query) + "\n" + TIMESTAMP + "\n" + md5_hex(请求体字节) ) )
+```
+
+`POST /api/v1/upstream/orders` 请求体 `{"sku_id":商品ID,"quantity":1,"downstream_order_no":"下游订单号"}`，以 `downstream_order_no` 去重；余额不足 HTTP 402 `insufficient_balance`。查单返回 `fulfillment.payload` 为卡密文本。
+
+### 上游：本站从别的站进货
+
+1. 后台 →「上游站点」→ 新增：名称、协议（星屿 / 异次元 / 萌次元 / 独角数卡）、对方网站根地址、凭据（加密保存）、默认加价（百分比或固定金额）、同步间隔。
+2. 「测试」验证凭据；「选品导入」拉取对方商品并按加价生成本地商品（以「人工交付」类型销售、库存跟随上游）；「立即同步」或后台每 N 分钟自动同步价格与库存。
+3. 买家付款成功后，系统为每个上游商品建立一个采购任务并**只自动尝试一次**：成功即把上游卡密写入订单交付；超时、断连、响应异常、上游拒绝（如余额不足）都转为「待处理」，在后台概览与「上游站点」页面提示。
+4. 管理员核对上游后，可「重试」（沿用同一个本地幂等号：星屿 `idempotency_key`、异次元 `request_no`、独角 `downstream_order_no`；萌次元 `trade_no` = 幂等号 md5 前 24 位）或「人工交付」。
+5. 所有出站请求：仅 http/https、连接与读取超时、不跟随重定向、忽略系统代理、响应上限 8 MB，并在连接时解析 DNS，拒绝 127.0.0.0/8、10/8、172.16/12、192.168/16、169.254/16、100.64/10、::1、fc00::/7、fe80::/10 等内网与保留地址（防 SSRF / DNS 重绑定）。
+
+### 协议核实情况
+
+| 协议 | 依据 | 状态 |
+| --- | --- | --- |
+| 异次元 acg-faka | 官方文档 faka.wiki/zh-cn/dev/api.html 与 acg-faka 源码 `app/Util/Str.php`、`app/Interceptor/SharedValidation.php`、`app/Controller/Shared/Commodity.php` | 签名与字段已核实；本地双实例 mock 测试通过；未与真实站点联调 |
+| 萌次元 mcy-shop | mcy-shop `kernel/Util/Str.php`（签名）与 acg-faka `app/Service/Bind/Shared.php` 的 `mcyRequest` 客户端（端点、头、字段） | OpenApi 插件服务端源码未公开；`trade_no` 是否被上游去重未核实，重试前须人工核对；未联调 |
+| 独角数卡 Dujiao-Next | 官方仓库 `internal/upstream/signer.go`、`internal/app/httpserver/middleware/upstream_auth.go`、`internal/modules/upstreamapi/transport/http/*` | 签名、路由、错误码已核实；未联调 |

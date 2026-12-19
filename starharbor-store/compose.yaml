@@ -16,6 +16,7 @@ services:
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://127.0.0.1:8080}
       SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
       DEMO_SEED: ${DEMO_SEED:-false}
+      TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-0}
       TZ: Asia/Shanghai
     volumes:
       - shop-data:/app/data

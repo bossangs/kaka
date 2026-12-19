@@ -62,6 +62,14 @@
       try{const code=String(new FormData(redeemForm).get('code')||'').trim();if(!code)throw Error('请输入卡密');redeemBusy=true;submit.disabled=true;await api('/api/wallet/redeem',{method:'POST',body:JSON.stringify({code})});redeemForm.reset();toast('卡密兑换成功');await load();}
       catch(e){toast(e.message);}finally{redeemBusy=false;submit.disabled=false;}
     };
+    const topup=$('#walletTopupForm');
+    if(topup)topup.onsubmit=async event=>{
+      event.preventDefault();const submit=topup.querySelector('button');if(submit.disabled)return;
+      try{const amount_cents=cents(new FormData(topup).get('amount'));submit.disabled=true;submit.setAttribute('aria-busy','true');
+        const result=await api('/api/wallet/topups',{method:'POST',body:JSON.stringify({amount_cents})});topup.reset();
+        if(window.StarharborPay)await window.StarharborPay.showOrder(result.order.order_no,result.order_token);toast('充值订单已创建，请选择支付方式');
+      }catch(e){toast(e.message);}finally{submit.disabled=false;submit.removeAttribute('aria-busy');}
+    };
     load();
   }
   window.addEventListener('starharbor:bootstrap-refresh', event=>{resetIdentity(event.detail?.user);load(event.detail?.csrf_token?event.detail:null);});

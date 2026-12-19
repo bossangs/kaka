@@ -103,11 +103,12 @@ def _upsert_meta(conn, entity, entity_id, data):
 
 
 def _allowed_urls(app, conn):
+    from .slugs import public_slug
     urls = [_same_public_url(app, "/")]
-    for r in conn.execute("SELECT id FROM products WHERE active=1 ORDER BY id").fetchall():
-        urls.append(_same_public_url(app, f"/products/{r[0]}"))
-    for r in conn.execute("SELECT c.id FROM categories c WHERE EXISTS (SELECT 1 FROM products p WHERE p.category_id=c.id AND p.active=1) ORDER BY c.id").fetchall():
-        urls.append(_same_public_url(app, f"/categories/{r[0]}"))
+    for r in conn.execute("SELECT * FROM products WHERE active=1 ORDER BY id").fetchall():
+        urls.append(_same_public_url(app, f"/products/{public_slug(r)}"))
+    for r in conn.execute("SELECT c.* FROM categories c WHERE EXISTS (SELECT 1 FROM products p WHERE p.category_id=c.id AND p.active=1) ORDER BY c.id").fetchall():
+        urls.append(_same_public_url(app, f"/categories/{public_slug(r)}"))
     return urls
 
 
@@ -234,25 +235,37 @@ def register(app, db, require_admin, product_view):
         if not session.get('csrf'): session['csrf']=secrets.token_urlsafe(32)
         return render_template("seo_admin.html", seo=_site(db()), csrf_value=session['csrf'])
 
-    @app.get("/products/<int:entity_id>")
-    def seo_product(entity_id):
-        p = db().execute("SELECT * FROM products WHERE id=? AND active=1", (entity_id,)).fetchone()
+    @app.get("/products/<segment>")
+    def seo_product(segment):
+        from . import slugs
+        from flask import redirect
+        if len(segment) > 120: return jsonify(ok=False, error="商品不存在"), 404
+        p, moved = slugs.resolve(db(), "product", segment, "active=1")
         if not p: return jsonify(ok=False, error="商品不存在"), 404
-        public = product_view(p); m = _meta(db(), "product", entity_id); title = m["title"] or public.get("name", p["name"]); desc = m["description"] or public.get("description", p["description"]); canonical = _same_public_url(app, _validate_canonical(m["canonical"] or f"/products/{entity_id}", allow_empty=False))
+        if moved: return redirect(f"/products/{moved}", code=301)
+        entity_id = p["id"]; slug = slugs.public_slug(p)
+        public = product_view(p); m = _meta(db(), "product", entity_id); title = m["title"] or public.get("name", p["name"]); desc = m["description"] or public.get("description", p["description"]); canonical = _same_public_url(app, _validate_canonical(m["canonical"] or f"/products/{slug}", allow_empty=False))
         price = int(public.get("price_cents", p["price_cents"])); stock = int(public.get("stock", p["stock"]))
         offer = {"@type":"Offer", "priceCurrency":"CNY", "price":f"{price/100:.2f}", "availability":"https://schema.org/InStock" if stock > 0 else "https://schema.org/OutOfStock", "url":canonical}
-        return render_template("seo.html", title=title, description=desc, canonical=canonical, heading=title, body=desc, products=[{"id": entity_id, "name": public.get("name", p["name"]), "price": f"{price/100:.2f}", "stock": stock}], jsonld=_safe_json({"@context":"https://schema.org","@type":"Product","name":public.get("name",p["name"]),"description":desc,"offers":offer}), seo=_effective_site(app, db()))
+        return render_template("seo.html", title=title, description=desc, canonical=canonical, heading=title, body=desc, products=[{"id": entity_id, "slug": slug, "name": public.get("name", p["name"]), "price": f"{price/100:.2f}", "stock": stock}], jsonld=_safe_json({"@context":"https://schema.org","@type":"Product","name":public.get("name",p["name"]),"description":desc,"url":canonical,"offers":offer}), seo=_effective_site(app, db()))
 
-    @app.get("/categories/<int:entity_id>")
-    def seo_category(entity_id):
-        c = db().execute("SELECT * FROM categories WHERE id=?", (entity_id,)).fetchone()
+    @app.get("/categories/<segment>")
+    def seo_category(segment):
+        from . import slugs
+        from flask import redirect
+        if len(segment) > 120: return jsonify(ok=False, error="分类不存在"), 404
+        c, moved = slugs.resolve(db(), "category", segment)
         if not c: return jsonify(ok=False, error="分类不存在"), 404
-        products = db().execute("SELECT id,name,description,price_cents,stock FROM products WHERE category_id=? AND active=1 ORDER BY id", (entity_id,)).fetchall()
+        if moved: return redirect(f"/categories/{moved}", code=301)
+        entity_id = c["id"]; cslug = slugs.public_slug(c)
+        rows = db().execute("SELECT * FROM products WHERE category_id=? AND active=1 ORDER BY id", (entity_id,)).fetchall()
+        # Auto-delivery stock lives in the cards table; the products.stock column is only for manual items.
+        products = [dict(product_view(row), slug=slugs.public_slug(row)) for row in rows]
         if not products: return jsonify(ok=False, error="分类不存在"), 404
-        m = _meta(db(), "category", entity_id); title = m["title"] or c["name"]; desc = m["description"] or f"{c['name']}分类商品"; canonical = _same_public_url(app, _validate_canonical(m["canonical"] or f"/categories/{entity_id}", allow_empty=False))
-        items = [{"@type":"ListItem","position":i,"url":_same_public_url(app,f"/products/{p['id']}"),"name":p["name"]} for i,p in enumerate(products,1)]
-        listing = [{"id":p["id"],"name":p["name"],"description":p["description"],"price":f"{int(p['price_cents'])/100:.2f}","stock":int(p["stock"])} for p in products]
-        return render_template("seo.html", title=title, description=desc, canonical=canonical, heading=title, body=desc, products=listing, jsonld=_safe_json({"@context":"https://schema.org","@type":"ItemList","name":title,"itemListElement":items}), seo=_effective_site(app, db()))
+        m = _meta(db(), "category", entity_id); title = m["title"] or c["name"]; desc = m["description"] or f"{c['name']}分类商品"; canonical = _same_public_url(app, _validate_canonical(m["canonical"] or f"/categories/{cslug}", allow_empty=False))
+        items = [{"@type":"ListItem","position":i,"url":_same_public_url(app,f"/products/{p['slug']}"),"name":p["name"]} for i,p in enumerate(products,1)]
+        listing = [{"id":p["id"],"slug":p["slug"],"name":p["name"],"description":p["description"],"price":f"{int(p['price_cents'])/100:.2f}","stock":int(p["stock"])} for p in products]
+        return render_template("seo.html", title=title, description=desc, canonical=canonical, heading=title, body=desc, products=listing, jsonld=_safe_json({"@context":"https://schema.org","@type":"ItemList","name":title,"url":canonical,"itemListElement":items}), seo=_effective_site(app, db()))
 
     @app.get("/sitemap.xml")
     def sitemap():

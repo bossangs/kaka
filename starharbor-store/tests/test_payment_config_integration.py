@@ -58,6 +58,7 @@ def complete_configs():
         "wechat": {"WECHAT_APPID": "db-wx", "WECHAT_MCHID": "db-mch", "WECHAT_SERIAL_NO": "db-serial", "WECHAT_PRIVATE_KEY": wechat_private, "WECHAT_API_V3_KEY": "d" * 32, "WECHAT_PLATFORM_PUBLIC_KEY": wechat_public, "WECHAT_ENDPOINT": "https://api.mch.weixin.qq.com"},
         "paypal": {"PAYPAL_CLIENT_ID": "db-client", "PAYPAL_CLIENT_SECRET": "db-secret", "PAYPAL_WEBHOOK_ID": "db-hook", "PAYPAL_API_BASE": "https://api-m.sandbox.paypal.com", "PAYPAL_CNY_PER_USD": "7.20", "PAYPAL_SANDBOX": "true"},
         "bepusdt": {"BEPUSDT_API_URL": "https://bep.example.test", "BEPUSDT_API_TOKEN": "db-bep-token"},
+        "epay": {"EPAY_GATEWAY": "https://pay.example.com", "EPAY_PID": "1001", "EPAY_KEY": "db-epay-key", "EPAY_TYPES": "alipay,wxpay", "EPAY_MODE": "submit"},
     }
 
 
