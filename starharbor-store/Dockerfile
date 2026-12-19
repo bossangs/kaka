@@ -12,5 +12,5 @@ COPY --chown=shop:shop templates ./templates
 COPY --chown=shop:shop static ./static
 USER shop
 EXPOSE 8080
-HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=5 CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health',timeout=3)"
+HEALTHCHECK --interval=30s --timeout=20s --start-period=60s --retries=5 CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health',timeout=15)"
 CMD ["gunicorn", "--bind", "0.0.0.0:8080", "--workers", "1", "--threads", "4", "--timeout", "45", "--access-logfile", "-", "--error-logfile", "-", "shop:create_app()"]
