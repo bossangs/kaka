@@ -60,6 +60,10 @@ def register(app, services):
     with app.app_context():
         db().executescript(SCHEMA)
 
+    def note(kind):
+        hook = ns.get("security_note")
+        if hook: hook(kind)
+
     # ---------- core ----------
     def account_for_key(key_row):
         if key_row is None: return None
@@ -204,7 +208,8 @@ def register(app, services):
         account = account_for_key(key)
         if account is None or account["protocol"] != "acgfaka": raise APIError("商户ID不存在")
         expected = php_sign(form, decrypt(key["secret_enc"]))
-        if not isinstance(form.get("sign"), str) or not hmac.compare_digest(expected, form["sign"].lower()): raise APIError("密钥错误")
+        if not isinstance(form.get("sign"), str) or not hmac.compare_digest(expected, form["sign"].lower()):
+            note("api_signature"); raise APIError("密钥错误")
         check_ip(account)
         return account, form
 
@@ -221,7 +226,8 @@ def register(app, services):
     def acg_item(account, p, detail=False):
         row = {"id": p["id"], "name": p["name"], "code": str(p["id"]), "price": yuan(p["retail_price_cents"]), "user_price": yuan(p["supply_price_cents"]),
                "factory_price": yuan(p["supply_price_cents"]), "stock": int(p["stock"]), "delivery_way": 0 if p["delivery_type"] == "auto" else 1,
-               "draft_status": 0, "contact_type": 0, "password_status": 0, "minimum": 0, "maximum": 0, "seckill_status": 0}
+               "draft_status": 0, "contact_type": 0, "password_status": 0, "minimum": 0, "maximum": 0, "seckill_status": 0,
+               "cover": p.get("image_url") or ""}
         if detail: row.update(description=p["description"], config={}, widget=None)
         return row
 
@@ -297,7 +303,8 @@ def register(app, services):
                 if account is None or account["protocol"] != "mcy": raise APIError("鉴权失败")
                 form = request.form.to_dict()
                 expected = php_sign(form, decrypt(key["secret_enc"]), drop_arrays=True)
-                if not hmac.compare_digest(expected, request.headers.get("Api-Signature", "").lower()): raise APIError("签名错误")
+                if not hmac.compare_digest(expected, request.headers.get("Api-Signature", "").lower()):
+                    note("api_signature"); raise APIError("签名错误")
                 check_ip(account)
                 return jsonify(code=200, msg="success", data=handler(account, form))
             except APIError as exc:
@@ -306,9 +313,9 @@ def register(app, services):
 
     def mcy_item(account, p):
         cats = {r["id"]: r["name"] for r in db().execute("SELECT id,name FROM categories")}
-        return {"id": p["id"], "name": p["name"], "introduce": p["description"], "picture_url": "", "widget": "",
+        return {"id": p["id"], "name": p["name"], "introduce": p["description"], "picture_url": p.get("image_url") or "", "widget": "",
                 "category": {"name": cats.get(p["category_id"], "未分类")},
-                "sku": [{"id": p["id"], "name": "默认", "stock_price": yuan(p["supply_price_cents"]), "stock": int(p["stock"])}]}
+                "sku": [{"id": p["id"], "name": "默认", "picture_url": p.get("image_url") or "", "stock_price": yuan(p["supply_price_cents"]), "stock": int(p["stock"])}]}
 
     def mcy_qty(form):
         try: q = int(form.get("quantity", "1"))
@@ -347,14 +354,15 @@ def register(app, services):
         account = account_for_key(key)
         if account is None or account["protocol"] != "dujiao": return None, dj_error(403, "invalid_api_key", "api key is invalid or disabled")
         expected = dujiao_sign(decrypt(key["secret_enc"]), request.method, request.path, ts, request.get_data(cache=True))
-        if not hmac.compare_digest(expected, sig.lower()): return None, dj_error(401, "invalid_signature", "signature verification failed")
+        if not hmac.compare_digest(expected, sig.lower()):
+            note("api_signature"); return None, dj_error(401, "invalid_signature", "signature verification failed")
         try: check_ip(account)
         except APIError as exc: return None, dj_error(403, "ip_not_allowed", exc.message)
         return account, None
 
     def dj_product(p):
         return {"id": p["id"], "title": p["name"], "description": p["description"], "content": p["description"], "price_amount": yuan(p["supply_price_cents"]),
-                "category_id": p["category_id"] or 0, "images": [], "is_active": True, "stock_status": "in_stock" if p["stock"] > 0 else "out_of_stock",
+                "category_id": p["category_id"] or 0, "images": [p["image_url"]] if p.get("image_url") else [], "is_active": True, "stock_status": "in_stock" if p["stock"] > 0 else "out_of_stock",
                 "stock_quantity": int(p["stock"]), "fulfillment_type": "auto" if p["delivery_type"] == "auto" else "manual",
                 "skus": [{"id": p["id"], "sku_code": p.get("slug") or str(p["id"]), "price_amount": yuan(p["supply_price_cents"]), "stock_quantity": int(p["stock"]), "is_active": True, "spec_values": {}}]}
 

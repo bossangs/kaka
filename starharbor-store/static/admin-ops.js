@@ -27,12 +27,14 @@
   /* ================= 上游站点 ================= */
   async function upstream() {
     const content = shell('上游站点与采购', 'SUPPLY · UPSTREAM');
-    const add = actionButton('新增上游站点', () => siteForm(), 'button mint'); $('.content-head', content).append(add);
+    const add = actionButton('新增上游站点', () => siteForm(), 'button mint');
+    const fill = actionButton('补全图片', async () => { try { const r = await api('/api/admin/upstream/fill-images', json('POST', {})); toast(`已补全 ${r.filled} 张图片` + (r.failed ? `，${r.failed} 张下载失败` : '') + (r.remaining ? `，还有 ${r.remaining} 张待处理（可再点一次）` : '') + (r.no_picture ? `；${r.no_picture} 个商品上游本身无图` : '') + (r.errors && r.errors.length ? '；' + r.errors.join('；') : '')); } catch (e) { toast(e.message); } });
+    $('.content-head', content).append(fill, add);
     const [sites, jobs] = await Promise.all([api('/api/admin/upstream/sites'), api('/api/admin/upstream/jobs')]);
     const protocols = sites.protocols || [];
     const failed = jobs.counts?.failed || 0, waiting = jobs.counts?.waiting || 0;
     if (failed) content.append(el('p', 'notice bad', `有 ${failed} 个采购任务待人工处理：上游下单失败或结果不确定。系统不会自动重试，请先到上游后台核对是否已成交，再选择「重试」或「人工交付」。`));
-    content.append(el('p', 'notice', '支持协议：星屿 STARHARBOR、异次元 acg-faka（店铺共享）、萌次元 mcy-shop（OpenApi 插件）、独角数卡 Dujiao-Next。导入的商品以「人工交付」方式在本站销售，买家付款后自动向上游下单取卡并交付。'));
+    content.append(el('p', 'notice', '支持协议：星屿 STARHARBOR、异次元 acg-faka（店铺共享）、萌次元 mcy-shop（OpenApi 插件）、独角数卡 Dujiao-Next。导入的商品在前台显示为「自动发卡」（不显示货源标识），买家付款后自动向上游下单取卡并交付；商品图片会一并下载到本站。'));
 
     const sitePanel = el('section', 'panel'); const head = el('div', 'panel-head'); head.append(el('h2', '', `上游站点（${(sites.items || []).length}）`)); sitePanel.append(head);
     if (!(sites.items || []).length) sitePanel.append(el('p', 'field-hint', '还没有上游站点。点击右上角「新增上游站点」，填写对方网站地址与对接凭据。'));
@@ -278,5 +280,90 @@
     modal(form);
   }
 
-  window.StarharborAdminPages = {upstream, resellers, system};
+
+  /* ================= 安全防护 ================= */
+  async function security() {
+    const content = shell('安全防护', 'SECURITY · SHIELD');
+    let ov;
+    try { ov = await api('/api/admin/security/overview'); } catch (e) { content.append(el('p', 'notice bad', e.message)); return; }
+    const K = ov.kinds || {}; const kindName = k => K[k] || k;
+    const banBtn = actionButton('手动封禁 IP', () => banForm()); const wlBtn = actionButton('加白名单', () => whitelistForm());
+    $('.content-head', content).append(banBtn, wlBtn);
+    if (!ov.config.enabled) content.append(el('p', 'notice warn', '自动封禁已关闭：仍记录攻击事件，但不会自动封禁。'));
+    const stats = el('div', 'stats');
+    [['今日事件', ov.stats.today_events], ['今日来源 IP', ov.stats.today_ips], ['今日新封禁', ov.stats.bans_today], ['封禁中', ov.stats.active_bans]].forEach(([k, v]) => { const s = el('div', 'stat'); s.append(el('small', '', k), el('strong', '', String(v))); stats.append(s); });
+    content.append(stats);
+    const kinds = Object.entries(ov.today_by_kind || {}).sort((a, b) => b[1] - a[1]);
+    if (kinds.length) { const line = el('div', 'tag-row'); kinds.forEach(([k, n]) => line.append(tag(`${kindName(k)} ${n}`, k === 'scan' ? 'bad' : 'info'))); content.append(line); }
+    content.append(el('p', 'field-hint', `你当前的 IP：${ov.your_ip || '—'}（管理员使用过的 IP 永不自动封禁）。`));
+
+    const unban = ip => actionButton('解封', async () => { try { await api(`/api/admin/security/bans/${encodeURIComponent(ip)}`, json('DELETE')); toast('已解封 ' + ip); security(); } catch (e) { toast(e.message); } });
+    const banNow = ip => actionButton('封禁', () => banForm(ip), 'ghost danger');
+    const allow = ip => actionButton('白名单', async () => { if (!window.confirm(`把 ${ip} 加入白名单？白名单内 IP 永不封禁。`)) return; try { await api('/api/admin/security/whitelist', json('POST', {cidr: ip, note: '从攻击排行加入'})); toast('已加入白名单'); security(); } catch (e) { toast(e.message); } });
+
+    const top = el('section', 'panel'); const th = el('div', 'panel-head'); th.append(el('h2', '', `攻击 IP 排行（近 ${ov.days} 天）`)); top.append(th);
+    if (!ov.top.length) top.append(el('p', 'field-hint', '暂无安全事件。'));
+    else { const w = el('div', 'table-wrap'); w.append(table(['IP', '次数', '类型', '首次', '最近', '状态', '操作'], ov.top.map(r => [
+      el('span', 'mono', r.ip), String(r.count), (() => { const d = el('div', 'tag-row'); r.kinds.forEach(k => d.append(tag(kindName(k), k === 'scan' ? 'bad' : 'muted'))); return d; })(), when(r.first_at), when(r.last_at),
+      r.whitelisted ? tag('白名单') : (r.banned ? tag('封禁中', 'bad') : tag('未封禁', 'muted')),
+      (() => { const a = el('div', 'actions'); a.append(actionButton('事件', () => { ipBox.value = r.ip; loadEvents(); evPanel.scrollIntoView({behavior: 'smooth'}); })); if (!r.whitelisted) a.append(r.banned ? unban(r.ip) : banNow(r.ip), allow(r.ip)); return a; })()
+    ]))); top.append(w); }
+    content.append(top);
+
+    const bans = el('section', 'panel'); bans.append(el('h2', '', `封禁中（${ov.bans.length}）`));
+    if (!ov.bans.length) bans.append(el('p', 'field-hint', '当前没有被封禁的 IP。'));
+    else { const w = el('div', 'table-wrap'); w.append(table(['IP', '原因', '方式', '到期', '操作'], ov.bans.map(b => [el('span', 'mono', b.ip), b.reason, b.auto ? tag('自动', 'warn') : tag('手动', 'info'), b.permanent ? '永久' : when(b.until), (() => { const a = el('div', 'actions'); a.append(unban(b.ip)); return a; })()]))); bans.append(w); }
+    content.append(bans);
+
+    const evPanel = el('section', 'panel'); const eh = el('div', 'panel-head'); eh.append(el('h2', '', '最近事件'));
+    const ipBox = el('input'); ipBox.placeholder = '按 IP 筛选'; ipBox.className = 'filter-input'; ipBox.inputMode = 'decimal';
+    const kindSel = el('select'); [['', '全部类型'], ...Object.entries(K)].forEach(([v, t]) => { const o = el('option', '', t); o.value = v; kindSel.append(o); });
+    const go = actionButton('筛选', () => loadEvents()); const filters = el('div', 'filters'); filters.append(ipBox, kindSel, go); eh.append(filters); evPanel.append(eh);
+    const evBox = el('div', 'table-wrap'); evPanel.append(evBox); content.append(evPanel);
+    async function loadEvents() {
+      const q = new URLSearchParams({limit: '100'}); if (ipBox.value.trim()) q.set('ip', ipBox.value.trim()); if (kindSel.value) q.set('kind', kindSel.value);
+      try { const {items} = await api('/api/admin/security/events?' + q); evBox.replaceChildren(items.length ? table(['时间', 'IP', '类型', '路径', 'UA'], items.map(e => [when(e.created_at), el('span', 'mono', e.ip), tag(e.kind_name, e.kind === 'scan' ? 'bad' : 'muted'), el('span', 'mono clip', e.path), el('span', 'clip', e.ua || '—')])) : el('p', 'field-hint', '没有匹配的事件。')); }
+      catch (e) { evBox.replaceChildren(el('p', 'notice bad', e.message)); }
+    }
+    kindSel.onchange = loadEvents; ipBox.onkeydown = e => { if (e.key === 'Enter') loadEvents(); };
+    loadEvents();
+
+    const wl = el('section', 'panel'); wl.append(el('h2', '', `白名单（${ov.whitelist.length}）`));
+    if (!ov.whitelist.length) wl.append(el('p', 'field-hint', '白名单为空。可把自己的固定 IP、对接方服务器加入白名单。'));
+    else { const w = el('div', 'table-wrap'); w.append(table(['IP / 网段', '备注', '加入时间', '操作'], ov.whitelist.map(x => [el('span', 'mono', x.cidr), x.note || '—', when(x.created_at), (() => { const a = el('div', 'actions'); a.append(actionButton('移除', async () => { if (!window.confirm(`移除白名单 ${x.cidr}？`)) return; try { await api('/api/admin/security/whitelist/remove', json('POST', {cidr: x.cidr})); toast('已移除'); security(); } catch (e) { toast(e.message); } })); return a; })()]))); wl.append(w); }
+    content.append(wl);
+
+    const cfg = ov.config; const cf = el('form', 'panel form'); cf.append(el('h2', '', '自动封禁规则'));
+    const en = el('label', 'check'); const enabled = el('input'); enabled.type = 'checkbox'; enabled.checked = cfg.enabled; en.append(enabled, el('span', '', '启用自动封禁')); cf.append(en);
+    const grid = el('div', 'form-grid'); cf.append(grid);
+    const num = (label, key, hint) => field(grid, label, key, {type: 'number', value: cfg[key], hint});
+    const win = num('统计时间窗（分钟）', 'window_minutes'); const evt = num('时间窗内安全事件上限', 'event_threshold', '超过即封禁'); const scan = num('时间窗内扫描探测上限', 'scan_threshold', '访问 /.env、/wp-admin、*.php 等');
+    const ban = num('封禁时长（分钟）', 'ban_minutes', '0 = 永久'); const rpm = num('单 IP 每分钟请求上限', 'requests_per_minute', '超过记一次「请求过于频繁」'); const keep = num('事件保留天数', 'retention_days', '更早的事件自动清理');
+    const save = el('button', 'button', '保存规则'); cf.append(save);
+    cf.onsubmit = async e => { e.preventDefault(); try { await api('/api/admin/security/config', json('PUT', {enabled: enabled.checked, window_minutes: Number(win.value), event_threshold: Number(evt.value), scan_threshold: Number(scan.value), ban_minutes: Number(ban.value), requests_per_minute: Number(rpm.value), retention_days: Number(keep.value)})); toast('规则已保存'); } catch (err) { toast(err.message); } };
+    content.append(cf);
+
+    const purge = el('section', 'panel'); purge.append(el('h2', '', '清理日志'), el('p', 'field-hint', `当前共 ${ov.stats.total_events} 条事件。封禁记录不受影响。`));
+    const pr = el('div', 'actions'); [[7, '清理 7 天前'], [1, '清理 1 天前'], [0, '清空全部']].forEach(([d, t]) => pr.append(actionButton(t, async () => { if (!window.confirm(`确认${t}的安全事件？`)) return; try { const r = await api('/api/admin/security/purge', json('POST', {older_than_days: d})); toast(`已清理 ${r.removed} 条`); security(); } catch (e) { toast(e.message); } }, d === 0 ? 'ghost danger' : 'ghost')));
+    purge.append(pr); content.append(purge);
+  }
+  function banForm(ip = '') {
+    const form = el('form', 'form'); form.append(el('h2', '', '封禁 IP'));
+    const i = field(form, 'IP 地址', 'ip', {value: ip, required: true, placeholder: '如 203.0.113.7'});
+    const m = field(form, '时长', 'm', {options: [['60', '1 小时'], ['1440', '1 天'], ['10080', '7 天'], ['0', '永久']]});
+    const r = field(form, '原因（可选）', 'r', {placeholder: '如 恶意刷单'});
+    form.append(el('button', 'button', '确认封禁'));
+    form.onsubmit = async e => { e.preventDefault(); try { await api('/api/admin/security/bans', json('POST', {ip: i.value.trim(), minutes: Number(m.value), reason: r.value})); closeModal(); toast('已封禁'); security(); } catch (err) { toast(err.message); } };
+    modal(form);
+  }
+  function whitelistForm() {
+    const form = el('form', 'form'); form.append(el('h2', '', '加入白名单'));
+    const c = field(form, 'IP 或网段', 'cidr', {required: true, placeholder: '如 203.0.113.7 或 203.0.113.0/24', hint: '白名单内的地址永不封禁，已有封禁会同时解除。'});
+    const n = field(form, '备注（可选）', 'note');
+    form.append(el('button', 'button', '加入白名单'));
+    form.onsubmit = async e => { e.preventDefault(); try { await api('/api/admin/security/whitelist', json('POST', {cidr: c.value.trim(), note: n.value})); closeModal(); toast('已加入白名单'); security(); } catch (err) { toast(err.message); } };
+    modal(form);
+  }
+
+  window.StarharborAdminPages = {upstream, resellers, system, security};
 })();

@@ -92,7 +92,7 @@ def _order_text(app, row, prefix, delivery=None):
     lines = [prefix, "", f"订单号：{_safe(row['order_no'])}", f"商品：{_safe(row['items_text'] if 'items_text' in row.keys() else '')}",
              f"金额：{int(row['total_cents'] or 0) / 100:.2f} CNY", f"查单入口：{base}/#lookup"]
     if delivery is not None:
-        kind = "自动卡密" if str(delivery["delivery_type"]) == "auto" else "人工交付"
+        kind = "自动卡密" if str(delivery["delivery_type"]) in ("auto", "upstream") else "人工交付"
         lines += [f"商品：{_safe(delivery['product_name'])}", f"交付方式：{kind}"]
         cfg = _settings(app, "mail")
         if _on(cfg.get("MAIL_INCLUDE_DELIVERY")):

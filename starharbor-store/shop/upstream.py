@@ -14,16 +14,18 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import html
 import json
 import logging
+import re
 import secrets
 import time
 from decimal import Decimal, InvalidOperation
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from flask import g, request
 
-from . import netguard
+from . import images, netguard
 from .common import APIError, number, text, utc
 from .supply import dujiao_sign, php_sign
 
@@ -35,6 +37,37 @@ CREATE TABLE IF NOT EXISTS upstream_products(product_id INTEGER PRIMARY KEY REFE
 CREATE TABLE IF NOT EXISTS upstream_jobs(id INTEGER PRIMARY KEY,order_id INTEGER NOT NULL REFERENCES orders(id),product_id INTEGER NOT NULL REFERENCES products(id),site_id INTEGER NOT NULL REFERENCES upstream_sites(id),remote_id TEXT NOT NULL,quantity INTEGER NOT NULL,request_no TEXT NOT NULL UNIQUE,status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','processing','waiting','done','failed')),remote_order_no TEXT NOT NULL DEFAULT '',attempts INTEGER NOT NULL DEFAULT 0,last_error TEXT NOT NULL DEFAULT '',note TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL,updated_at TEXT NOT NULL,UNIQUE(order_id,product_id));
 CREATE INDEX IF NOT EXISTS idx_upstream_jobs_status ON upstream_jobs(status,updated_at);
 """
+
+
+def ensure_columns(conn):
+    """Idempotent: upstream_products.remote_image (the remote picture URL, kept for later re-download)."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(upstream_products)")}
+    if columns and "remote_image" not in columns:
+        conn.execute("ALTER TABLE upstream_products ADD COLUMN remote_image TEXT NOT NULL DEFAULT ''")
+
+
+def clean_description(value, base_url):
+    """Plain text for buyers: strip HTML (remote <img> are dropped, never hot-linked) and every mention of
+    the upstream host, so the supplier cannot be identified from the product page."""
+    if isinstance(value, dict): value = value.get("zh-CN") or value.get("zh") or next(iter(value.values()), "")
+    value = str(value or "")
+    if "<" in value and ">" in value:
+        value = re.sub(r"(?is)<(script|style)\b.*?</\1>", "", value)
+        value = re.sub(r"(?i)<br\s*/?>|</p>|</div>|</li>|</h[1-6]>", "\n", value)
+        value = re.sub(r"<[^>]+>", "", value)
+    value = html.unescape(value)
+    host = (urlsplit(base_url).hostname or "").lower()
+    if host:
+        bare = host[4:] if host.startswith("www.") else host
+        h = re.escape(bare)
+        value = re.sub(r"(?i)(?:https?:)?//(?:[a-z0-9-]+\.)*" + h + r"(?::\d+)?[^\s\"'<>()]*", "", value)
+        value = re.sub(r"(?i)(?<![a-z0-9.\-/])(?:[a-z0-9-]+\.)*" + h + r"(?![a-z0-9\-]|\.[a-z0-9])", "", value)
+    value = re.sub(r"[ \t]+\n", "\n", value)
+    return re.sub(r"\n{3,}", "\n\n", value).strip()
+
+
+def _image_http(method, url, **kwargs):
+    return _http(method, url, **kwargs)  # late-bound so tests patching _http also cover image downloads
 
 
 class UpstreamError(Exception):
@@ -81,6 +114,11 @@ class Adapter:
     def __init__(self, base_url, cred_id, cred_secret):
         self.base = base_url.rstrip("/"); self.cred_id = cred_id; self.secret = cred_secret
 
+    def img(self, src):
+        """Absolute URL for a remote picture field (relative paths are joined to the upstream site root)."""
+        url = images.resolve(self.base, src)
+        return "" if url.lower().split("?")[0].endswith("/favicon.ico") else url  # acg-faka placeholder = no picture
+
     def ping(self): raise NotImplementedError
     def list_products(self): raise NotImplementedError
     def buy(self, remote_id, quantity, request_no): raise NotImplementedError
@@ -120,7 +158,8 @@ class StarharborAdapter(Adapter):
     def list_products(self):
         d = self._signed("GET", "/api/v1/products")
         return [{"id": str(p["id"]), "name": p.get("name", ""), "description": p.get("description", ""),
-                 "cost_cents": int(p.get("supply_price_cents", p.get("price_cents", 0))), "stock": _stock(p.get("stock")), "category": str(p.get("category_id") or "")}
+                 "cost_cents": int(p.get("supply_price_cents", p.get("price_cents", 0))), "stock": _stock(p.get("stock")), "category": str(p.get("category_id") or ""),
+                 "image": self.img(p.get("image_url") or p.get("image"))}
                 for p in d.get("items", []) if isinstance(p, dict) and "id" in p]
 
     def _result(self, order):
@@ -165,7 +204,7 @@ class AcgFakaAdapter(Adapter):
                 if not code: continue
                 cost = _cents(item.get("user_price", item.get("price")))
                 out.append({"id": str(code), "name": item.get("name", ""), "description": item.get("description", ""), "cost_cents": cost,
-                            "stock": _stock(item.get("stock")), "category": group.get("name", "")})
+                            "stock": _stock(item.get("stock")), "category": group.get("name", ""), "image": self.img(item.get("cover"))})
         return out
 
     def _parse(self, d, trade_no):
@@ -219,7 +258,8 @@ class McyAdapter(Adapter):
             for sku in skus:
                 name = item.get("name", "") + ("" if len(skus) == 1 else " · " + str(sku.get("name", "")))
                 out.append({"id": str(sku.get("id")), "name": name, "description": item.get("introduce", ""), "cost_cents": _cents(sku.get("stock_price")),
-                            "stock": _stock(sku.get("stock")), "category": (item.get("category") or {}).get("name", "")})
+                            "stock": _stock(sku.get("stock")), "category": (item.get("category") or {}).get("name", ""),
+                            "image": self.img(sku.get("picture_url") or item.get("picture_url"))})
         return out
 
     def buy(self, remote_id, quantity, request_no):
@@ -260,11 +300,14 @@ class DujiaoAdapter(Adapter):
             for p in d.get("items") or []:
                 title = p.get("title")
                 if isinstance(title, dict): title = title.get("zh-CN") or next(iter(title.values()), "")
+                pics = [x for x in (p.get("images") or []) if isinstance(x, str) and x.strip()] if isinstance(p.get("images"), list) else []
+                desc = p.get("description")
+                if isinstance(desc, dict): desc = desc.get("zh-CN") or next(iter(desc.values()), "")
                 for sku in p.get("skus") or [{"id": p.get("id"), "price_amount": p.get("price_amount"), "stock_quantity": p.get("stock_quantity"), "is_active": p.get("is_active", True)}]:
                     if not sku.get("is_active", True): continue
                     out.append({"id": str(sku.get("id")), "name": str(title or "") + ("" if len(p.get("skus") or []) <= 1 else " · " + str(sku.get("sku_code", ""))),
-                                "description": str(p.get("description") or "") if not isinstance(p.get("description"), dict) else "", "cost_cents": _cents(sku.get("price_amount")),
-                                "stock": _stock(sku.get("stock_quantity")), "category": str(p.get("category_id") or "")})
+                                "description": str(desc or ""), "cost_cents": _cents(sku.get("price_amount")),
+                                "stock": _stock(sku.get("stock_quantity")), "category": str(p.get("category_id") or ""), "image": self.img(pics[0]) if pics else ""})
             total = d.get("total") or 0
             if page * 50 >= total or not d.get("items"): break
             page += 1
@@ -306,6 +349,7 @@ def register(app, services):
     require_admin, encrypt, decrypt = ns["require_admin"], ns["encrypt"], ns["decrypt"]
     with app.app_context():
         db().executescript(SCHEMA)
+        ensure_columns(db())
 
     def adapter_for(site):
         cls = ADAPTERS.get(site["protocol"])
@@ -396,6 +440,53 @@ def register(app, services):
                 conn.execute("UPDATE upstream_jobs SET status='pending' WHERE id=? AND status='waiting'", (job["id"],))
             run_job(job["id"])
 
+    image_budget = 25  # seconds of picture downloads per sync / import request
+
+    def download_missing(site_id=None, deadline=None, limit=None):
+        """Download pictures for linked products that have none yet. Failures only mean 'still no picture'."""
+        sql = "SELECT u.product_id,u.remote_image FROM upstream_products u JOIN products p ON p.id=u.product_id WHERE p.image='' AND u.remote_image<>''"
+        args = []
+        if site_id: sql += " AND u.site_id=?"; args.append(site_id)
+        rows = db().execute(sql + " ORDER BY u.product_id", args).fetchall()
+        filled = failed = 0
+        for index, row in enumerate(rows):
+            if (deadline is not None and time.monotonic() >= deadline) or (limit is not None and index >= limit):
+                break
+            name = images.fetch_and_store(app, row["remote_image"], _image_http)
+            if not name:
+                failed += 1; continue
+            with transaction() as conn:
+                if conn.execute("UPDATE products SET image=? WHERE id=? AND image=''", (name, row["product_id"])).rowcount:
+                    filled += 1
+                else:
+                    images.delete_if_unused(app, conn, name)
+        remaining = max(0, len(rows) - filled - failed)
+        return {"filled": filled, "failed": failed, "remaining": remaining}
+
+    def refresh_remote_images(site):
+        """Re-read picture URLs from the upstream listing (for products imported before pictures were supported)."""
+        remote = {p["id"]: p for p in adapter_for(site).list_products()}
+        with transaction() as conn:
+            for link in conn.execute("SELECT product_id,remote_id FROM upstream_products WHERE site_id=?", (site["id"],)).fetchall():
+                item = remote.get(link["remote_id"])
+                if item is not None:
+                    conn.execute("UPDATE upstream_products SET remote_image=? WHERE product_id=?", (item.get("image") or "", link["product_id"]))
+
+    def fill_images(site_id=None, deadline=None):
+        """Admin 「补全图片」: refresh picture URLs from each upstream site, then download the missing ones."""
+        sql, args = "SELECT * FROM upstream_sites", []
+        if site_id: sql += " WHERE id=?"; args.append(site_id)
+        errors = []
+        for site in db().execute(sql, args).fetchall():
+            pending = db().execute("SELECT 1 FROM upstream_products u JOIN products p ON p.id=u.product_id WHERE u.site_id=? AND p.image='' LIMIT 1", (site["id"],)).fetchone()
+            if not pending: continue
+            try: refresh_remote_images(site)
+            except UpstreamError as exc: errors.append(f"{site['name']}：{exc.message}")
+        result = download_missing(site_id, deadline=deadline)
+        result["no_picture"] = db().execute("SELECT count(*) FROM upstream_products u JOIN products p ON p.id=u.product_id WHERE p.image='' AND u.remote_image=''" + (" AND u.site_id=?" if site_id else ""), ([site_id] if site_id else [])).fetchone()[0]
+        result["errors"] = errors
+        return result
+
     def sync_site(site_id):
         site = db().execute("SELECT * FROM upstream_sites WHERE id=?", (site_id,)).fetchone()
         if not site: raise APIError("上游站点不存在", 404)
@@ -417,14 +508,24 @@ def register(app, services):
                     held = conn.execute("SELECT coalesce(sum(i.quantity),0) FROM order_items i JOIN orders o ON o.id=i.order_id WHERE i.product_id=? AND o.status='pending'", (link["product_id"],)).fetchone()[0]
                     if price is not None: conn.execute("UPDATE products SET price_cents=? WHERE id=?", (price, link["product_id"]))
                     if item["stock"] is not None: conn.execute("UPDATE products SET stock=? WHERE id=?", (max(0, item["stock"] - held), link["product_id"]))
-                    conn.execute("UPDATE upstream_products SET cost_cents=?,remote_stock=?,remote_name=?,synced_at=? WHERE product_id=?", (cost, item["stock"], item["name"], utc(), link["product_id"]))
+                    conn.execute("UPDATE upstream_products SET cost_cents=?,remote_stock=?,remote_name=?,remote_image=?,synced_at=? WHERE product_id=?", (cost, item["stock"], item["name"], item.get("image") or "", utc(), link["product_id"]))
                     changed += 1
             conn.execute("UPDATE upstream_sites SET last_sync_at=?,last_error=? WHERE id=?", (utc(), error[:300], site_id))
-        if remote is not None: poll_waiting(site_id)
+        if remote is not None:
+            try: download_missing(site_id, deadline=time.monotonic() + image_budget)
+            except Exception: log.exception("upstream_image_fill")
+            poll_waiting(site_id)
         if error: raise APIError("同步失败：" + error, 502)
         return changed
 
-    ns.update(upstream_run_job=run_job, upstream_sync_site=sync_site, upstream_poll_waiting=poll_waiting)
+    ns.update(upstream_run_job=run_job, upstream_sync_site=sync_site, upstream_poll_waiting=poll_waiting, upstream_fill_images=fill_images)
+
+    @app.cli.command("fill-upstream-images")
+    def fill_upstream_images_cli():
+        """Download missing pictures for every imported upstream product (no time limit)."""
+        import click
+        result = fill_images()
+        click.echo(json.dumps(result, ensure_ascii=False))
     app.extensions["upstream_tick"] = lambda: tick()
 
     def tick():
@@ -546,15 +647,30 @@ def register(app, services):
                 if conn.execute("SELECT 1 FROM upstream_products WHERE site_id=? AND remote_id=?", (sid, item["id"])).fetchone(): continue
                 if item["cost_cents"] is None: fail(f"上游商品 {item['name']} 没有可用的拿货价")
                 price = price_with_markup(item["cost_cents"], markup_type, markup_value)
+                # badge stays empty: buyers must not be able to tell the item is resold from another site
                 pid = conn.execute("INSERT INTO products(name,description,price_cents,delivery_type,category_id,stock,accent,badge,active,slug,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                                   (item["name"][:120] or f"上游商品 {item['id']}", (item["description"] or "")[:10000], price, "manual", category_id, item["stock"] or 0, "#d7f5ea", "上游货源", 1, slugs.placeholder(), utc())).lastrowid
+                                   (item["name"][:120] or f"商品 {item['id']}", clean_description(item["description"], site["base_url"])[:10000], price, "manual", category_id, item["stock"] or 0, "#d7f5ea", "", 1, slugs.placeholder(), utc())).lastrowid
                 slugs.assign(conn, "product", pid, "", item["name"])
                 conn.execute("DELETE FROM slug_redirects WHERE entity='product' AND target_id=?", (pid,))
-                conn.execute("INSERT INTO upstream_products(product_id,site_id,remote_id,remote_name,cost_cents,remote_stock,markup_type,markup_value,synced_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                             (pid, sid, item["id"], item["name"], item["cost_cents"], item["stock"], markup_type, markup_value, utc()))
+                conn.execute("INSERT INTO upstream_products(product_id,site_id,remote_id,remote_name,cost_cents,remote_stock,markup_type,markup_value,remote_image,synced_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                             (pid, sid, item["id"], item["name"], item["cost_cents"], item["stock"], markup_type, markup_value, item.get("image") or "", utc()))
                 created.append(pid)
         audit("upstream.import", f"{sid}:{len(created)}")
-        return success(imported=len(created), product_ids=created)
+        pictures = {"filled": 0, "failed": 0, "remaining": 0}
+        if created:  # outside the transaction; whatever is left over is picked up by the next sync
+            try: pictures = download_missing(sid, deadline=time.monotonic() + image_budget)
+            except Exception: log.exception("upstream_import_images")
+        return success(imported=len(created), product_ids=created, images=pictures)
+
+    @app.post("/api/admin/upstream/fill-images")
+    def up_fill_images():
+        require_admin(); ns["rate_limit"]("upstream-fill-images", 20, 300)
+        data = request.get_json(silent=True) or {}
+        site_id = data.get("site_id") if isinstance(data, dict) else None
+        if site_id is not None: site_or_404(number(site_id, 1))
+        result = fill_images(site_id, deadline=time.monotonic() + 30)
+        audit("upstream.fill_images", f"{site_id or 'all'}:{result['filled']}")
+        return success(**result)
 
     @app.post("/api/admin/upstream/sites/<int:sid>/sync")
     def up_sync(sid):
@@ -565,7 +681,7 @@ def register(app, services):
     @app.get("/api/admin/upstream/products")
     def up_products():
         require_admin()
-        rows = db().execute("SELECT u.*,p.name,p.price_cents,p.stock,p.active,s.name site_name FROM upstream_products u JOIN products p ON p.id=u.product_id JOIN upstream_sites s ON s.id=u.site_id ORDER BY u.product_id DESC").fetchall()
+        rows = db().execute("SELECT u.*,p.name,p.price_cents,p.stock,p.active,p.image,s.name site_name FROM upstream_products u JOIN products p ON p.id=u.product_id JOIN upstream_sites s ON s.id=u.site_id ORDER BY u.product_id DESC").fetchall()
         return success(items=[dict(r) for r in rows])
 
     @app.put("/api/admin/upstream/products/<int:pid>")

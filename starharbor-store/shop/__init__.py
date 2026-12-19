@@ -31,10 +31,12 @@ def create_app(test_config=None):
     if base.scheme == 'https': app.config['SESSION_COOKIE_SECURE'] = True
     services=Runtime(app,root,admin_email,admin_password)
     services.init_database(); services.register_core()
+    from . import security
+    security.register(app,services)  # before other modules: wraps require_admin and gates banned IPs first
     from . import auth, catalog, orders, wallet, payment_routes, admin, payment_config, business_config
-    from . import supply, upstream, system
+    from . import supply, upstream, system, images
     auth.register(app,services); catalog.register(app,services); orders.register(app,services); wallet.register(app,services); payment_routes.register(app,services); admin.register(app,services); payment_config.register(app,services); business_config.register(app,services)
-    supply.register(app,services); upstream.register(app,services); system.register(app,services)
+    images.register(app,services); supply.register(app,services); upstream.register(app,services); system.register(app,services)
     app.db=services.db; app.payment_config_db=services.namespace['db']; app.require_admin=services.namespace['require_admin']; app.product_view=services.namespace['product_view']; app.apply_payment_event=getattr(services,'apply_payment_event',None)
     app.extensions['delivery_mail'] = {'decrypt': services.namespace['decrypt'], 'shop_info': services.namespace['shop_info']}
     app.extensions['seo_secrets'] = {'encrypt': services.namespace['encrypt'], 'decrypt': services.namespace['decrypt']}

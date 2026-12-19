@@ -112,7 +112,7 @@ def _body(app, row, delivery, order, decrypt, shop_info):
     order_no = _safe(order["order_no"], "order number")
     product = ' '.join(str(delivery["product_name"]).splitlines())
     base = str(app.config.get("PUBLIC_BASE_URL", _env("PUBLIC_BASE_URL", "http://127.0.0.1:8080"))).rstrip("/")
-    kind = '自动卡密' if delivery['delivery_type'] == 'auto' else '人工交付'
+    kind = '自动卡密' if delivery['delivery_type'] in ('auto', 'upstream') else '人工交付'
     lines = [f"{name} · 发货通知", "", "你购买的以下商品已完成交付：", f"订单号：{order_no}", f"商品：{product}", f"交付方式：{kind}",
              f"查单入口：{base}/#lookup", "请使用原订单号、下单邮箱和查单密码查看交付内容。", "同一订单的其他人工商品如未交付，仍需等待管理员处理。"]
     if _env("MAIL_INCLUDE_DELIVERY", "false").lower() in _TRUE:

@@ -44,7 +44,7 @@ def register(app, services):
             'available_cards': conn.execute("SELECT count(*) FROM cards WHERE status='available'").fetchone()[0],
         }
         all_products = services.namespace['product_views'](conn.execute('SELECT * FROM products WHERE active=1'))
-        return success(stats=stats, recent_orders=services.namespace['order_views'](conn.execute('SELECT * FROM orders ORDER BY id DESC LIMIT 8')), low_stock=[p for p in all_products if p['stock'] < 5])
+        return success(stats=stats, recent_orders=services.namespace['order_views'](conn.execute('SELECT * FROM orders ORDER BY id DESC LIMIT 8'), internal=True), low_stock=[p for p in all_products if p['stock'] < 5])
 
     @app.route('/api/admin/categories', methods=['GET', 'POST'])
     @app.route('/api/admin/categories/<int:category_id>', methods=['PUT', 'DELETE'])
@@ -79,7 +79,13 @@ def register(app, services):
     @app.route('/api/admin/products/<int:product_id>', methods=['PUT', 'DELETE'])
     def admin_products(product_id=None):
         require_admin()
-        if request.method == 'GET': return success(items=services.namespace['product_views'](db().execute('SELECT * FROM products ORDER BY id DESC')))
+        if request.method == 'GET':
+            items = services.namespace['product_views'](db().execute('SELECT * FROM products ORDER BY id DESC'))
+            try: sources = {r['product_id']: r['site_name'] for r in db().execute('SELECT u.product_id,s.name site_name FROM upstream_products u JOIN upstream_sites s ON s.id=u.site_id')}
+            except sqlite3.OperationalError: sources = {}
+            for item in items:  # admin only: which products are bought from an upstream site
+                item['upstream_site'] = sources.get(item['id'])
+            return success(items=items)
         with transaction() as conn:
             old = conn.execute('SELECT * FROM products WHERE id=?', (product_id,)).fetchone() if product_id else None
             if product_id and not old: fail('商品不存在', 404)
@@ -135,7 +141,7 @@ def register(app, services):
         require_admin(); status = request.args.get('status', '')
         sql, args = 'SELECT * FROM orders', []
         if status: sql += ' WHERE status=?'; args.append(status)
-        return success(items=services.namespace['order_views'](db().execute(sql + ' ORDER BY id DESC LIMIT 500', args), True))
+        return success(items=services.namespace['order_views'](db().execute(sql + ' ORDER BY id DESC LIMIT 500', args), True, True))
 
     @app.post('/api/admin/orders/<no>/fulfill')
     def manual_fulfill(no):
@@ -156,7 +162,7 @@ def register(app, services):
             try: conn.execute("UPDATE upstream_jobs SET status='done',note='管理员人工交付',updated_at=? WHERE order_id=? AND status IN ('pending','failed','waiting')", (utc(), row['id']))
             except sqlite3.OperationalError: pass
             conn.execute("UPDATE orders SET status='fulfilled' WHERE id=?", (row['id'],)); audit('order.fulfill', no)
-        return success(order=order_view(order_by_no(no), True))
+        return success(order=order_view(order_by_no(no), True, True))
 
     @app.get('/api/admin/orders.csv')
     def export_orders():

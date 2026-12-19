@@ -312,3 +312,16 @@ dialog>div:last-child,dialog>form:last-child{padding-bottom:calc(22px + env(safe
 .detail-buy .button{padding:0 12px}
 @media (max-width:399px){.detail-buy{grid-template-columns:1fr 1fr}.detail-buy .stepper{grid-column:1/-1;justify-self:center}}
 .drawer.open~#toast{bottom:auto;top:16px}
+
+/* product pictures: fixed boxes so loading images never shift the layout */
+.pic{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block;z-index:2;background:var(--sand)}
+.product-art.has-pic:before,.product-art.has-pic:after,.detail-art.has-pic:before{display:none}
+.has-pic>.product-glyph,.has-pic>.detail-glyph,.has-pic>.thumb-glyph{visibility:hidden}
+.detail-glyph{font-size:64px;font-weight:800;color:var(--sea-900);opacity:.85;position:relative;z-index:1}
+.detail-art.has-pic{height:auto;aspect-ratio:16/9;background:var(--sand)}
+.cart-thumb{position:relative;overflow:hidden}
+.line-items li.with-thumb{align-items:center}
+.line-name{display:flex;align-items:center;gap:10px;min-width:0;overflow-wrap:anywhere}
+.line-thumb{position:relative;flex:0 0 36px;width:36px;height:36px;border-radius:9px;overflow:hidden;display:grid;place-items:center;font-size:14px;font-weight:800;color:var(--sea-900);background:linear-gradient(150deg,var(--accent,#cfe9df),#fff 130%)}
+@media (min-width:560px){.product-art.has-pic{height:auto;aspect-ratio:16/10}}
+

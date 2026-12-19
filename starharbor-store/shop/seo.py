@@ -247,7 +247,10 @@ def register(app, db, require_admin, product_view):
         public = product_view(p); m = _meta(db(), "product", entity_id); title = m["title"] or public.get("name", p["name"]); desc = m["description"] or public.get("description", p["description"]); canonical = _same_public_url(app, _validate_canonical(m["canonical"] or f"/products/{slug}", allow_empty=False))
         price = int(public.get("price_cents", p["price_cents"])); stock = int(public.get("stock", p["stock"]))
         offer = {"@type":"Offer", "priceCurrency":"CNY", "price":f"{price/100:.2f}", "availability":"https://schema.org/InStock" if stock > 0 else "https://schema.org/OutOfStock", "url":canonical}
-        return render_template("seo.html", title=title, description=desc, canonical=canonical, heading=title, body=desc, products=[{"id": entity_id, "slug": slug, "name": public.get("name", p["name"]), "price": f"{price/100:.2f}", "stock": stock}], jsonld=_safe_json({"@context":"https://schema.org","@type":"Product","name":public.get("name",p["name"]),"description":desc,"url":canonical,"offers":offer}), seo=_effective_site(app, db()))
+        image = public.get("image_url") or ""
+        ld = {"@context":"https://schema.org","@type":"Product","name":public.get("name",p["name"]),"description":desc,"url":canonical,"offers":offer}
+        if image: ld["image"] = [image]
+        return render_template("seo.html", title=title, description=desc, canonical=canonical, heading=title, body=desc, image=image, hero=public.get("image") or "", products=[{"id": entity_id, "slug": slug, "name": public.get("name", p["name"]), "price": f"{price/100:.2f}", "stock": stock}], jsonld=_safe_json(ld), seo=_effective_site(app, db()))
 
     @app.get("/categories/<segment>")
     def seo_category(segment):
@@ -263,8 +266,8 @@ def register(app, db, require_admin, product_view):
         products = [dict(product_view(row), slug=slugs.public_slug(row)) for row in rows]
         if not products: return jsonify(ok=False, error="分类不存在"), 404
         m = _meta(db(), "category", entity_id); title = m["title"] or c["name"]; desc = m["description"] or f"{c['name']}分类商品"; canonical = _same_public_url(app, _validate_canonical(m["canonical"] or f"/categories/{cslug}", allow_empty=False))
-        items = [{"@type":"ListItem","position":i,"url":_same_public_url(app,f"/products/{p['slug']}"),"name":p["name"]} for i,p in enumerate(products,1)]
-        listing = [{"id":p["id"],"slug":p["slug"],"name":p["name"],"description":p["description"],"price":f"{int(p['price_cents'])/100:.2f}","stock":int(p["stock"])} for p in products]
+        items = [dict({"@type":"ListItem","position":i,"url":_same_public_url(app,f"/products/{p['slug']}"),"name":p["name"]}, **({"image":p["image_url"]} if p.get("image_url") else {})) for i,p in enumerate(products,1)]
+        listing = [{"id":p["id"],"slug":p["slug"],"name":p["name"],"description":p["description"],"price":f"{int(p['price_cents'])/100:.2f}","stock":int(p["stock"]),"image":p.get("image") or ""} for p in products]
         return render_template("seo.html", title=title, description=desc, canonical=canonical, heading=title, body=desc, products=listing, jsonld=_safe_json({"@context":"https://schema.org","@type":"ItemList","name":title,"url":canonical,"itemListElement":items}), seo=_effective_site(app, db()))
 
     @app.get("/sitemap.xml")

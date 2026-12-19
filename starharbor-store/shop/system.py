@@ -291,6 +291,10 @@ def register(app, services):
             from . import slugs, supply, upstream
             conn.executescript(supply.SCHEMA); conn.executescript(upstream.SCHEMA)
             conn.execute("BEGIN IMMEDIATE"); slugs.ensure_schema(conn); conn.execute("COMMIT")
+            from . import images
+            conn.execute("BEGIN IMMEDIATE"); images.ensure_schema(conn); upstream.ensure_columns(conn); conn.execute("COMMIT")
+            from . import security
+            security.ensure_schema(conn)
             row = conn.execute("SELECT value FROM settings WHERE key='public_base_url'").fetchone()
             if row and row["value"]: app.config["PUBLIC_BASE_URL"] = row["value"]
         finally:

@@ -87,17 +87,36 @@ class Runtime:
                 marks = ','.join('?' * len(part))
                 counts.update({r[0]: r[1] for r in db().execute(f"SELECT product_id,count(*) FROM cards WHERE status='available' AND product_id IN ({marks}) GROUP BY product_id", part)})
             return counts
+        def upstream_ids(ids):
+            """Products sourced from an upstream site (bought automatically after payment)."""
+            found = set()
+            try:
+                for part in _chunks(sorted(set(ids))):
+                    marks = ','.join('?' * len(part))
+                    found.update(r[0] for r in db().execute(f'SELECT product_id FROM upstream_products WHERE product_id IN ({marks})', part))
+            except sqlite3.OperationalError:
+                pass  # table not created yet (very first start)
+            return found
         def product_views(rows):
+            from . import images
             rows = list(rows)
             counts = card_stock(row['id'] for row in rows if row['delivery_type'] == 'auto')
+            sourced = upstream_ids(row['id'] for row in rows if row['delivery_type'] == 'manual')
             out = []
             for row in rows:
                 value = dict(row)
                 if row['delivery_type'] == 'auto': value['stock'] = counts.get(row['id'], 0)
-                value['active'] = bool(value['active']); out.append(value)
+                value['active'] = bool(value['active'])
+                # Buyer-facing: upstream-sourced items are delivered automatically. delivery_type itself stays
+                # unchanged because order/stock logic depends on it.
+                value['auto_delivery'] = row['delivery_type'] == 'auto' or row['id'] in sourced
+                name = value.get('image') or ''
+                value['image'] = images.public_path(name)
+                value['image_url'] = images.absolute_url(app, name)
+                out.append(value)
             return out
         def product_view(row): return product_views([row])[0]
-        def order_views(rows, reveal=False):
+        def order_views(rows, reveal=False, internal=False):
             """Serialize orders with batched item/delivery/API-key lookups (no per-order N+1 queries)."""
             rows = list(rows)
             if not rows: return []
@@ -113,6 +132,15 @@ class Runtime:
                 for item in db().execute(f'SELECT order_id,product_id,product_name,content_enc,delivery_type,created_at FROM deliveries WHERE order_id IN ({marks}) ORDER BY id', part):
                     value = dict(item); value['content'] = self.decrypt(value.pop('content_enc'))
                     deliveries.setdefault(value.pop('order_id'), []).append(value)
+            if not internal:
+                # Buyers never see how an item was sourced: upstream deliveries read as automatic.
+                sourced = upstream_ids(i['product_id'] for lines in items.values() for i in lines if i['delivery_type'] == 'manual')
+                for lines in items.values():
+                    for i in lines:
+                        if i['product_id'] in sourced: i['delivery_type'] = 'auto'
+                for lines in deliveries.values():
+                    for d in lines:
+                        if d['delivery_type'] == 'upstream': d['delivery_type'] = 'auto'
             key_ids = sorted({row['api_key_id'] for row in rows if row['api_key_id']})
             for part in _chunks(key_ids):
                 marks = ','.join('?' * len(part))
@@ -126,7 +154,7 @@ class Runtime:
                 value['source'] = {'type': 'api', 'name': name} if name is not None else {'type': 'web', 'name': '商城前台'}
                 out.append(value)
             return out
-        def order_view(row, reveal=False): return order_views([row], reveal)[0]
+        def order_view(row, reveal=False, internal=False): return order_views([row], reveal, internal)[0]
         def order_by_no(no):
             row = db().execute('SELECT * FROM orders WHERE order_no=?', (no,)).fetchone()
             if not row: fail('订单不存在', 404)
@@ -159,15 +187,15 @@ class Runtime:
                 for row in conn.execute("SELECT * FROM orders WHERE status='pending' AND expires_at<=?",(utc(),)).fetchall(): release_inventory(conn,row,'expired')
         def authenticate_api():
             key_text=request.headers.get('X-Api-Key',''); timestamp=request.headers.get('X-Timestamp',''); nonce=request.headers.get('X-Nonce',''); signature=request.headers.get('X-Signature','')
-            if not timestamp.isdigit() or abs(int(time.time())-int(timestamp))>300 or not re.fullmatch(r'[A-Za-z0-9_-]{16,100}',nonce): fail('API签名时间窗或nonce不合法',401)
+            if not timestamp.isdigit() or abs(int(time.time())-int(timestamp))>300 or not re.fullmatch(r'[A-Za-z0-9_-]{16,100}',nonce): security_note('api_signature'); fail('API签名时间窗或nonce不合法',401)
             key=db().execute('SELECT * FROM api_keys WHERE key_hash=? AND active=1',(digest(key_text),)).fetchone()
-            if key is None: fail('API凭据无效',401)
+            if key is None: security_note('api_signature'); fail('API凭据无效',401)
             canonical='\n'.join((request.method,request.path,timestamp,nonce,hashlib.sha256(request.get_data(cache=True)).hexdigest()))
             expected=hmac.new(self.decrypt(key['secret_enc']).encode(),canonical.encode(),hashlib.sha256).hexdigest()
-            if not hmac.compare_digest(expected,signature): fail('API签名无效',401)
+            if not hmac.compare_digest(expected,signature): security_note('api_signature'); fail('API签名无效',401)
             with transaction() as conn:
                 try: conn.execute('INSERT INTO api_nonces VALUES(?,?,?)',(key['id'],nonce,int(time.time())))
-                except sqlite3.IntegrityError: fail('API请求重复，nonce已使用',409)
+                except sqlite3.IntegrityError: security_note('api_nonce'); fail('API请求重复，nonce已使用',409)
                 conn.execute('DELETE FROM api_nonces WHERE created_epoch<?',(int(time.time())-900,))
             g.api_key=key
         @app.errorhandler(APIError)
@@ -176,13 +204,16 @@ class Runtime:
         def oversized(_error): return jsonify(ok=False,error='请求体超过限制'),413
         @app.errorhandler(sqlite3.IntegrityError)
         def integrity(_error): return jsonify(ok=False,error='数据重复或关联记录不合法'),409
+        def security_note(kind):
+            hook = self.namespace.get('security_note')
+            if hook: hook(kind)
         @app.before_request
         def guard():
             if request.path.startswith('/api/v1/upstream/'): pass  # Dujiao-Next compatible routes verify their own 3-header HMAC
             elif request.path.startswith('/api/v1/'): authenticate_api()
             elif request.method in ('POST','PUT','PATCH','DELETE') and request.path.startswith('/api/') and not request.path.startswith('/api/payments/notify/'):
                 sent,stored=request.headers.get('X-CSRF-Token',''),session.get('csrf','')
-                if not sent or not stored or not hmac.compare_digest(sent,stored): fail('CSRF令牌无效，请刷新页面',403)
+                if not sent or not stored or not hmac.compare_digest(sent,stored): security_note('csrf'); fail('CSRF令牌无效，请刷新页面',403)
             if request.path.startswith('/api/') or request.path=='/': expire_orders()
         gzip_cache = {}
         def static_cache(response):
@@ -233,6 +264,8 @@ class Runtime:
             self.db().execute('PRAGMA journal_mode=WAL'); self.db().executescript((self.root/'shop/schema.sql').read_text())
             from . import slugs
             with self.namespace['transaction']() as conn: slugs.ensure_schema(conn)
+            from . import images
+            with self.namespace['transaction']() as conn: images.ensure_schema(conn)
             with self.namespace['transaction']() as conn:
                 configured = conn.execute('SELECT role FROM users WHERE email=?', (self.admin_email,)).fetchone()
                 if configured is not None:

@@ -6,7 +6,22 @@
   const S = {csrf: '', user: null, categories: [], products: [], known: new Map(), cart: [], payments: [], busy: false, auth: 'login', category: '', loadSeq: 0};
   const money = cents => `¥${(Number(cents || 0) / 100).toFixed(2)}`;
   const statusName = key => ({pending:'等待付款',paid:'已付款 · 待发货',fulfilled:'已交付',expired:'已过期',cancelled:'已取消'}[key] || key);
-  const deliveryName = type => type === 'auto' ? '自动发卡' : '人工交付';
+  const isAuto = product => !!(product && (product.auto_delivery || product.delivery_type === 'auto'));
+  const deliveryName = product => isAuto(product) ? '自动发卡' : '人工交付';
+  const safeImage = value => typeof value === 'string' && /^\/uploads\/products\/[a-f0-9]{32}\.(jpg|png|webp|gif)$/.test(value) ? value : '';
+  function picture(src, alt, size, eager = false) {
+    const img = document.createElement('img'); img.src = src; img.alt = alt || ''; img.decoding = 'async';
+    if (!eager) img.loading = 'lazy';
+    img.width = size[0]; img.height = size[1]; img.className = 'pic';
+    img.onerror = () => { const host = img.parentElement; img.remove(); if (host) host.classList.remove('has-pic'); };
+    return img;
+  }
+  function artFill(box, product, glyphClass, size, eager) {
+    const src = safeImage(product.image);
+    if (src) { box.classList.add('has-pic'); box.append(picture(src, product.name, size, eager)); }
+    const g = el('span', glyphClass, glyph(product.name)); g.setAttribute('aria-hidden', 'true'); box.prepend(g);
+    return box;
+  }
   const el = (tag, className, text) => { const node = document.createElement(tag); if (className) node.className = className; if (text !== undefined && text !== null) node.textContent = text; return node; };
   const glyph = name => (String(name || '星').trim()[0] || '星').toUpperCase();
   const accent = value => /^#[0-9a-fA-F]{6}$/.test(value || '') ? value : '#cfe9df';
@@ -93,10 +108,10 @@
     const soldOut = product.stock <= 0;
     const card = el('article', 'product-card' + (soldOut ? ' soldout' : ''));
     card.style.setProperty('--accent', accent(product.accent));
-    const art = el('div', 'product-art'); art.append(el('span', 'product-glyph', glyph(product.name)));
+    const art = artFill(el('div', 'product-art'), product, 'product-glyph', [400, 400]);
     const body = el('div', 'product-body');
     const top = el('div', 'product-top');
-    top.append(el('span', 'chip ' + (product.delivery_type === 'auto' ? 'mint' : ''), product.badge || deliveryName(product.delivery_type)));
+    top.append(el('span', 'chip ' + (isAuto(product) ? 'mint' : ''), product.badge || deliveryName(product)));
     top.append(el('span', 'chip ' + (soldOut ? 'danger' : 'muted'), soldOut ? '已售罄' : `库存 ${product.stock}`));
     const foot = el('div', 'product-foot');
     const price = el('span', 'price' + (product.price_cents === 0 ? ' free' : ''), product.price_cents === 0 ? '免费' : money(product.price_cents));
@@ -115,14 +130,14 @@
     try {
       const {product} = await api('/api/products/' + encodeURIComponent(id)); S.known.set(product.id, product);
       box.replaceChildren();
-      const art = el('div', 'detail-art'); art.style.setProperty('--accent', accent(product.accent)); art.append(el('span', '', glyph(product.name)));
-      const chips = el('div', 'product-top'); chips.append(el('span', 'chip ' + (product.delivery_type === 'auto' ? 'mint' : ''), deliveryName(product.delivery_type)));
+      const art = artFill(el('div', 'detail-art'), product, 'detail-glyph', [1200, 675], true); art.style.setProperty('--accent', accent(product.accent));
+      const chips = el('div', 'product-top'); chips.append(el('span', 'chip ' + (isAuto(product) ? 'mint' : ''), deliveryName(product)));
       if (product.badge) chips.append(el('span', 'chip', product.badge));
       const title = el('h2', '', product.name); title.id = 'productDetailTitle';
       const priceRow = el('div', 'detail-price'); priceRow.append(el('span', 'price' + (product.price_cents === 0 ? ' free' : ''), product.price_cents === 0 ? '免费' : money(product.price_cents)), el('span', 'chip ' + (product.stock > 0 ? 'muted' : 'danger'), product.stock > 0 ? `库存 ${product.stock}` : '已售罄'));
       const facts = el('div', 'detail-facts');
       const fact = (label, value) => { const d = el('div'); d.append(el('b', '', value), document.createTextNode(label)); return d; };
-      facts.append(fact('交付方式', product.delivery_type === 'auto' ? '付款后自动发卡' : '付款后人工处理'), fact('订单查询', '邮箱 + 查单密码'));
+      facts.append(fact('交付方式', isAuto(product) ? '付款后自动发卡' : '付款后人工处理'), fact('订单查询', '邮箱 + 查单密码'));
       const link = el('a', 'detail-link', '商品详情页 / 分享链接'); link.href = '/products/' + encodeURIComponent(product.slug || product.id);
       let qty = 1; const max = Math.max(0, Math.min(product.stock, 100));
       const stepper = el('div', 'stepper'); const out = el('output', '', '1');
@@ -146,7 +161,7 @@
     if (!S.cart.length) return;
     const all = (await api('/api/products')).items || []; all.forEach(p => S.known.set(p.id, p));
     const before = S.cart.length; let clamped = false;
-    S.cart = S.cart.filter(item => { const p = S.known.get(item.product_id); if (!p || p.stock <= 0) return false; if (item.quantity > p.stock) { item.quantity = p.stock; clamped = true; } Object.assign(item, {name: p.name, price_cents: p.price_cents, stock: p.stock, accent: p.accent}); return true; });
+    S.cart = S.cart.filter(item => { const p = S.known.get(item.product_id); if (!p || p.stock <= 0) return false; if (item.quantity > p.stock) { item.quantity = p.stock; clamped = true; } Object.assign(item, {name: p.name, price_cents: p.price_cents, stock: p.stock, accent: p.accent, image: p.image}); return true; });
     if (S.cart.length < before || clamped) toast('购物车已按最新库存与价格更新');
     renderCart();
   }
@@ -154,8 +169,8 @@
     const old = S.cart.find(item => item.product_id === product.id);
     const want = (old ? old.quantity : 0) + quantity;
     if (want > product.stock) { toast('超过可售库存', 'error'); return; }
-    if (old) Object.assign(old, {quantity: want, price_cents: product.price_cents, stock: product.stock});
-    else S.cart.push({product_id: product.id, name: product.name, price_cents: product.price_cents, quantity, stock: product.stock, accent: product.accent});
+    if (old) Object.assign(old, {quantity: want, price_cents: product.price_cents, stock: product.stock, image: product.image});
+    else S.cart.push({product_id: product.id, name: product.name, price_cents: product.price_cents, quantity, stock: product.stock, accent: product.accent, image: product.image});
     renderCart(); if (!quiet) toast(`已加入购物车 · ${product.name}`);
   }
   const cartTotal = () => S.cart.reduce((sum, item) => sum + item.price_cents * item.quantity, 0);
@@ -164,7 +179,7 @@
     const list = $('#cartItems'); list.replaceChildren();
     S.cart.forEach((item, index) => {
       const row = el('div', 'cart-line');
-      const thumb = el('div', 'cart-thumb', glyph(item.name)); thumb.style.setProperty('--accent', accent(item.accent));
+      const thumb = artFill(el('div', 'cart-thumb'), item, 'thumb-glyph', [96, 96]); thumb.style.setProperty('--accent', accent(item.accent));
       const info = el('div'); info.append(el('p', '', item.name), el('small', '', `${money(item.price_cents)} × ${item.quantity}`));
       const remove = btn('移除', () => { S.cart.splice(index, 1); renderCart(); }, 'remove'); info.append(document.createElement('br'), remove);
       const stepper = el('div', 'stepper'); const minus = btn('−', () => { if (item.quantity > 1) item.quantity--; else S.cart.splice(index, 1); renderCart(); }, ''); const plus = btn('+', () => { if (item.quantity < item.stock) { item.quantity++; renderCart(); } else toast('超过可售库存', 'error'); }, '');
@@ -223,7 +238,7 @@
       section.append(btn('复制交付内容', async () => { try { await navigator.clipboard.writeText(delivery.content); toast('交付内容已复制'); } catch (_) { toast('请长按选中文字复制'); } }, 'button small'));
       card.append(section);
     });
-    if (order.status === 'paid') card.append(el('p', 'notice', '付款已确认，人工交付正在处理，完成后刷新即可看到交付内容。'));
+    if (order.status === 'paid') card.append(el('p', 'notice', '付款已确认，正在为你发货，稍后刷新即可看到交付内容。'));
     if (order.status === 'pending') card.append(el('p', 'notice warn', '请保存订单号；游客可用下单邮箱与查单密码再次查询。未付款订单 15 分钟后自动取消。'));
     const actions = el('div', 'order-actions');
     if (controls && order.status === 'pending') {
@@ -275,7 +290,7 @@
   function openCheckout() {
     if (!S.cart.length) return toast('购物车还是空的', 'error');
     const summary = $('#checkoutSummary'); summary.replaceChildren(); const ul = el('ul', 'line-items');
-    S.cart.forEach(item => { const li = el('li'); li.append(el('span', '', `${item.name} × ${item.quantity}`), el('span', '', money(item.price_cents * item.quantity))); ul.append(li); });
+    S.cart.forEach(item => { const li = el('li', 'with-thumb'); const name = el('span', 'line-name'); name.append(artFill(el('span', 'line-thumb'), item, 'thumb-glyph', [72, 72]), el('span', '', `${item.name} × ${item.quantity}`)); name.querySelector('.line-thumb').style.setProperty('--accent', accent(item.accent)); li.append(name, el('span', '', money(item.price_cents * item.quantity))); ul.append(li); });
     const total = el('div', 'summary-total'); total.append(el('span', '', '合计'), el('span', '', money(cartTotal()))); summary.append(ul, total);
     paymentChoices($('#paymentOptions'), cartTotal()); $('#checkoutResult').replaceChildren();
     const lookup = $('#checkoutForm [name="lookup_password"]');
