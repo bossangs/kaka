@@ -29,12 +29,13 @@
     const content = shell('上游站点与采购', 'SUPPLY · UPSTREAM');
     const add = actionButton('新增上游站点', () => siteForm(), 'button mint');
     const fill = actionButton('补全图片', async () => { try { const r = await api('/api/admin/upstream/fill-images', json('POST', {})); toast(`已补全 ${r.filled} 张图片` + (r.failed ? `，${r.failed} 张下载失败` : '') + (r.remaining ? `，还有 ${r.remaining} 张待处理（可再点一次）` : '') + (r.no_picture ? `；${r.no_picture} 个商品上游本身无图` : '') + (r.errors && r.errors.length ? '；' + r.errors.join('；') : '')); } catch (e) { toast(e.message); } });
-    $('.content-head', content).append(fill, add);
+    const fillDesc = actionButton('同步描述', async () => { try { const r = await api('/api/admin/upstream/fill-descriptions', json('POST', {})); toast(`已更新 ${r.updated} 个商品描述` + (r.skipped_edited ? `，${r.skipped_edited} 个已被手动修改（不覆盖）` : '') + (r.empty ? `，${r.empty} 个上游本身无描述` : '') + (r.incomplete ? `，${r.incomplete} 个未完成（可再点一次）` : '') + (r.errors && r.errors.length ? '；' + r.errors.join('；') : '')); } catch (e) { toast(e.message); } });
+    $('.content-head', content).append(fillDesc, fill, add);
     const [sites, jobs] = await Promise.all([api('/api/admin/upstream/sites'), api('/api/admin/upstream/jobs')]);
     const protocols = sites.protocols || [];
     const failed = jobs.counts?.failed || 0, waiting = jobs.counts?.waiting || 0;
     if (failed) content.append(el('p', 'notice bad', `有 ${failed} 个采购任务待人工处理：上游下单失败或结果不确定。系统不会自动重试，请先到上游后台核对是否已成交，再选择「重试」或「人工交付」。`));
-    content.append(el('p', 'notice', '支持协议：星屿 STARHARBOR、异次元 acg-faka（店铺共享）、萌次元 mcy-shop（OpenApi 插件）、独角数卡 Dujiao-Next。导入的商品在前台显示为「自动发卡」（不显示货源标识），买家付款后自动向上游下单取卡并交付；商品图片会一并下载到本站。'));
+    content.append(el('p', 'notice', '支持协议：星屿 STARHARBOR、异次元 acg-faka（店铺共享）、萌次元 mcy-shop（OpenApi 插件）、独角数卡 Dujiao-Next。导入的商品在前台显示为「自动发卡」（不显示货源标识），买家付款后自动向上游下单取卡并交付；商品图片与描述（含描述中的图片）会一并导入到本站；同步时，未被手动修改过的描述会跟随上游更新。'));
 
     const sitePanel = el('section', 'panel'); const head = el('div', 'panel-head'); head.append(el('h2', '', `上游站点（${(sites.items || []).length}）`)); sitePanel.append(head);
     if (!(sites.items || []).length) sitePanel.append(el('p', 'field-hint', '还没有上游站点。点击右上角「新增上游站点」，填写对方网站地址与对接凭据。'));

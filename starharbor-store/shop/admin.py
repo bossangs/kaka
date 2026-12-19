@@ -3,6 +3,7 @@ from flask import request, session, g, render_template, jsonify, Response
 from werkzeug.security import check_password_hash, generate_password_hash
 import csv, io, json, hashlib, hmac, os, re, secrets, sqlite3, time
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 from .common import APIError, digest, email, number, password, text, truth, utc
 from . import payments
 
@@ -83,9 +84,31 @@ def register(app, services):
             items = services.namespace['product_views'](db().execute('SELECT * FROM products ORDER BY id DESC'))
             try: sources = {r['product_id']: r['site_name'] for r in db().execute('SELECT u.product_id,s.name site_name FROM upstream_products u JOIN upstream_sites s ON s.id=u.site_id')}
             except sqlite3.OperationalError: sources = {}
+            raw = {r['id']: r['description'] for r in db().execute('SELECT id,description FROM products')}
             for item in items:  # admin only: which products are bought from an upstream site
                 item['upstream_site'] = sources.get(item['id'])
+                item['description_source'] = raw.get(item['id'], '')  # stored (cleaned) form, for the edit box
             return success(items=items)
+        prepared_description = None
+        if request.method in ('POST', 'PUT'):
+            incoming = request.get_json(silent=True)
+            if isinstance(incoming, dict) and 'description' in incoming:
+                # cleaned before the write transaction: remote pictures are downloaded to /uploads (SSRF-guarded)
+                from . import richtext, images
+                raw_description = text(incoming['description'], 200000)
+                own = (urlsplit(app.config['PUBLIC_BASE_URL']).hostname or '').lower()
+                def keep_image(src):
+                    src = src.strip()
+                    if images.NAME_RE.fullmatch(src[len('/uploads/'):]) and src.startswith('/uploads/'): return src  # already ours
+                    if src.startswith('//'): src = 'https:' + src
+                    parts = urlsplit(src)
+                    if (parts.hostname or '').lower() == own and parts.path.startswith('/uploads/') and images.NAME_RE.fullmatch(parts.path[len('/uploads/'):]): return parts.path
+                    if not src.lower().startswith(('http://', 'https://')): return ''  # relative non-upload path: nothing to fetch
+                    url = images.resolve(app.config['PUBLIC_BASE_URL'], src)
+                    if not url or (urlsplit(url).hostname or '').lower() == own: return ''
+                    name = images.fetch_and_store(app, url)
+                    return images.public_path(name) if name else ''
+                prepared_description = richtext.sanitize(raw_description, image_hook=keep_image)
         with transaction() as conn:
             old = conn.execute('SELECT * FROM products WHERE id=?', (product_id,)).fetchone() if product_id else None
             if product_id and not old: fail('商品不存在', 404)
@@ -94,7 +117,8 @@ def register(app, services):
                 return success()
             data = body(); previous = dict(old) if old else {}
             def val(key, default): return data.get(key, previous.get(key, default))
-            name = text(val('name', ''), 120); description = text(val('description', ''), 10000)
+            name = text(val('name', ''), 120)
+            description = prepared_description if prepared_description is not None else (previous.get('description') or '')
             price = number(val('price_cents', 0)); kind = val('delivery_type', 'auto')
             stock = number(val('stock', 0), 0, 1000000)
             category_id = val('category_id', None) or None
@@ -112,6 +136,8 @@ def register(app, services):
             values = (name, description, price, kind, category_id, stock if kind == 'manual' else 0, accent, badge, int(active))
             if product_id:
                 conn.execute('UPDATE products SET name=?,description=?,price_cents=?,delivery_type=?,category_id=?,stock=?,accent=?,badge=?,active=? WHERE id=?', values + (product_id,))
+                from . import richtext, images
+                for gone in set(richtext.local_images(old['description'])) - set(richtext.local_images(description)): images.delete_if_unused(app, conn, gone)
                 if not keep_slug: slugs.assign(conn, 'product', product_id, requested_slug, name)
             else:
                 product_id = conn.execute('INSERT INTO products(name,description,price_cents,delivery_type,category_id,stock,accent,badge,active,slug,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)', values + (slugs.placeholder(), utc())).lastrowid

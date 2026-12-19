@@ -63,7 +63,7 @@ def _https(url: str, *, provider: str = "", paypal_sandbox: bool = False) -> str
     except ValueError as exc: raise ValueError("invalid payment endpoint") from exc
     if parsed.scheme.lower() != "https" or parsed.username or parsed.password or port not in (None, 443):
         raise ValueError("payment endpoint must use an allowlisted HTTPS origin")
-    allowed = {"alipay": {"openapi.alipay.com", "openapi-sandbox.dl.alipaydev.com"}, "wechat": {"api.mch.weixin.qq.com"}, "paypal": {"api-m.paypal.com"} if not paypal_sandbox else {"api-m.sandbox.paypal.com"}}.get(provider)
+    allowed = {"alipay": {"openapi.alipay.com", "openapi-sandbox.dl.alipaydev.com"}, "wechat": {"api.mch.weixin.qq.com", "api2.mch.weixin.qq.com"}, "paypal": {"api-m.paypal.com"} if not paypal_sandbox else {"api-m.sandbox.paypal.com"}}.get(provider)
     if allowed is not None and host not in allowed: raise ValueError("payment endpoint is not allowlisted")
     return str(url)
 
@@ -160,7 +160,8 @@ def _checkout_alipay(payment: Mapping[str, Any], order: Mapping[str, Any], base_
     cents, currency = _amount(payment)
     if currency != "CNY":
         raise ValueError("Alipay requires CNY")
-    endpoint = _https(_env("ALIPAY_ENDPOINT", "https://openapi.alipay.com/gateway.do"), provider="alipay")
+    from .payment_config import alipay_gateway
+    endpoint = _https(alipay_gateway(_env("ALIPAY_ENDPOINT"), _env("ALIPAY_SANDBOX", "false").lower() == "true"), provider="alipay")
     out_trade_no = str(payment["payment_no"])
     biz = {"out_trade_no": out_trade_no, "total_amount": f"{Decimal(cents) / 100:.2f}", "subject": f"STARHARBOR {order['order_no']}"}
     params = {"app_id": _env("ALIPAY_APP_ID"), "method": "alipay.trade.precreate", "format": "JSON", "charset": "utf-8", "sign_type": "RSA2", "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"), "version": "1.0", "notify_url": base_url.rstrip("/") + "/api/payments/notify/alipay", "biz_content": json.dumps(biz, ensure_ascii=False, separators=(",", ":"))}
@@ -210,7 +211,8 @@ def _checkout_wechat(payment: Mapping[str, Any], order: Mapping[str, Any], base_
     cents, currency = _amount(payment)
     if currency != "CNY":
         raise ValueError("WeChat requires CNY")
-    endpoint = _https(_env("WECHAT_ENDPOINT", "https://api.mch.weixin.qq.com/v3/pay/transactions/native"), provider="wechat")
+    from .payment_config import wechat_native_url
+    endpoint = _https(wechat_native_url(_env("WECHAT_ENDPOINT")), provider="wechat")
     body = json.dumps({"appid": _env("WECHAT_APPID"), "mchid": _env("WECHAT_MCHID"), "description": f"STARHARBOR {order['order_no']}", "out_trade_no": str(payment["payment_no"]), "notify_url": base_url.rstrip("/") + "/api/payments/notify/wechat", "amount": {"total": cents, "currency": currency}}, separators=(",", ":")).encode()
     ts, nonce = str(int(time.time())), uuid.uuid4().hex
     data = _json(_post(endpoint, data=body, headers={"Authorization": _wechat_sign("POST", "/v3/pay/transactions/native", body, ts, nonce), "Content-Type": "application/json"}))
@@ -241,7 +243,8 @@ def quote(provider: str, total_cny_cents: int) -> tuple[int, str]:
 
 def _paypal_token() -> tuple[str, str]:
     sandbox = _env("PAYPAL_SANDBOX", "false").lower() == "true"
-    base = _https(_env("PAYPAL_API_BASE", "https://api-m.paypal.com"), provider="paypal", paypal_sandbox=sandbox)
+    from .payment_config import paypal_api
+    base = _https(paypal_api(_env("PAYPAL_API_BASE"), sandbox), provider="paypal", paypal_sandbox=sandbox)
     r = _post(base.rstrip("/") + "/v1/oauth2/token", auth=(_env("PAYPAL_CLIENT_ID"), _env("PAYPAL_CLIENT_SECRET")), data={"grant_type": "client_credentials"}, headers={"Accept": "application/json"})
     d = _json(r)
     if not d.get("access_token"):

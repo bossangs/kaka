@@ -118,12 +118,32 @@
     const add = el('button', 'add-btn', '+'); add.type = 'button'; add.disabled = soldOut; add.setAttribute('aria-label', `加入购物车：${product.name}`);
     add.onclick = event => { event.stopPropagation(); addCart(product); };
     foot.append(price, add);
-    body.append(top, el('h3', '', product.name), el('p', '', product.description || ''), foot);
+    body.append(top, el('h3', '', product.name), el('p', '', product.summary || product.description || ''), foot);
     card.append(art, body);
     card.tabIndex = 0; card.setAttribute('role', 'button'); card.setAttribute('aria-label', '查看商品：' + product.name);
     card.onclick = () => showProduct(product.id);
     card.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); showProduct(product.id); } };
     return card;
+  }
+  /* Description HTML is cleaned on the server; this is a second, lightweight whitelist before insertion. */
+  const RICH_TAGS = new Set(['P','BR','STRONG','B','EM','I','U','S','UL','OL','LI','H2','H3','H4','BLOCKQUOTE','A','IMG','TABLE','THEAD','TBODY','TR','TD','TH','HR','SPAN','CODE','PRE']);
+  const RICH_ATTRS = {A: ['href','title','rel','target'], IMG: ['src','alt','width','height','loading','decoding'], TD: ['colspan','rowspan'], TH: ['colspan','rowspan'], OL: ['start']};
+  function richNode(html) {
+    const box = el('div', 'detail-desc rich');
+    const doc = new DOMParser().parseFromString('<body>' + String(html || ''), 'text/html');
+    const copy = (src, dst) => { src.childNodes.forEach(node => {
+      if (node.nodeType === 3) { dst.append(document.createTextNode(node.textContent)); return; }
+      if (node.nodeType !== 1) return;
+      if (!RICH_TAGS.has(node.tagName)) { if (!['SCRIPT','STYLE','IFRAME','OBJECT','EMBED','TEMPLATE','SVG','MATH'].includes(node.tagName)) copy(node, dst); return; }
+      const out = document.createElement(node.tagName.toLowerCase());
+      for (const name of RICH_ATTRS[node.tagName] || []) { const v = node.getAttribute(name); if (v != null) out.setAttribute(name, v); }
+      if (node.tagName === 'A') { if (!/^https?:\/\//i.test(out.getAttribute('href') || '')) { copy(node, dst); return; } out.rel = 'nofollow noopener noreferrer'; out.target = '_blank'; }
+      if (node.tagName === 'IMG' && !/^\/uploads\/products\/[a-f0-9]{32}\.(jpg|png|webp|gif)$/.test(out.getAttribute('src') || '')) return;
+      if (node.tagName === 'TABLE') { const wrap = el('div', 'rich-table'); wrap.append(out); copy(node, out); dst.append(wrap); return; }
+      copy(node, out); dst.append(out);
+    }); };
+    copy(doc.body, box);
+    return box;
   }
   async function showProduct(id) {
     const box = $('#productDetail'); box.replaceChildren(el('div', 'detail-art'), el('p', 'form-hint', '正在加载商品…')); openDialog('#productDialog');
@@ -148,7 +168,8 @@
       const buy = btn('立即购买', () => { addCart(product, qty, true); $('#productDialog').close(); openCheckout(); }, 'button primary');
       add.disabled = buy.disabled = !product.stock; if (!product.stock) { minus.disabled = plus.disabled = true; }
       const bar = el('div', 'detail-buy'); bar.append(stepper, add, buy);
-      box.append(art, chips, title, priceRow, el('p', 'detail-desc', product.description || '暂无介绍'), facts, link, bar); sync();
+      const desc = product.description_html ? richNode(product.description_html) : el('p', 'detail-desc', product.description || '暂无介绍');
+      box.append(art, chips, title, priceRow, desc, facts, link, bar); sync();
     } catch (error) { $('#productDialog').close(); toast(error.message, 'error'); }
   }
 

@@ -116,7 +116,7 @@
     function field(name, labelText, type = 'text') { const label = document.createElement('label'); label.textContent = labelText; const input = document.createElement('input'); input.name = name; input.type = type; input.value = product[name] ?? ''; if (type === 'number') input.min = '0'; label.append(input); form.append(label); fields[name] = input; }
     field('name', '商品名称');
     const slugLabel = document.createElement('label'); slugLabel.textContent = '链接地址（slug）'; const slugBox = document.createElement('div'); slugBox.className = 'slug-field'; const prefix = document.createElement('span'); prefix.textContent = '/products/'; const slugInput = document.createElement('input'); slugInput.name = 'slug'; slugInput.value = product.slug || ''; slugInput.placeholder = '留空按名称自动生成'; slugInput.maxLength = 80; slugInput.pattern = '[a-z0-9]+(-[a-z0-9]+)*'; slugInput.autocapitalize = 'off'; slugInput.spellcheck = false; slugBox.append(prefix, slugInput); const slugHint = document.createElement('span'); slugHint.className = 'field-hint'; slugHint.textContent = '仅小写字母、数字和连字符；修改后旧链接自动 301 跳转到新地址。'; slugLabel.append(slugBox, slugHint); form.append(slugLabel); fields.slug = slugInput;
-    const descLabel = document.createElement('label'); descLabel.textContent = '描述'; const desc = document.createElement('textarea'); desc.name = 'description'; desc.rows = 4; desc.value = product.description || ''; descLabel.append(desc); form.append(descLabel); fields.description = desc;
+    const descLabel = document.createElement('label'); descLabel.textContent = '描述'; const desc = document.createElement('textarea'); desc.name = 'description'; desc.rows = 8; desc.value = product.description_source ?? product.description ?? ''; const descHelp = document.createElement('small'); descHelp.className = 'field-help'; descHelp.textContent = '支持纯文本（保留换行）或 HTML：段落、加粗、列表、标题、表格、链接、图片等；保存时自动清洗，远程图片会下载到本站（最多 20 张）。'; descLabel.append(desc, descHelp); form.append(descLabel); fields.description = desc;
     field('price_cents', '价格（分）', 'number');
     const deliveryLabel = document.createElement('label'); deliveryLabel.textContent = '交付方式'; const delivery = document.createElement('select'); delivery.name = 'delivery_type'; [['auto', '自动交付'], ['manual', '人工交付']].forEach(([value, text]) => { const option = document.createElement('option'); option.value = value; option.textContent = text; delivery.append(option); }); delivery.value = product.delivery_type || 'auto'; deliveryLabel.append(delivery); form.append(deliveryLabel); fields.delivery_type = delivery;
     const categoryLabel = document.createElement('label'); categoryLabel.textContent = '商品类别'; const category = document.createElement('select'); category.name = 'category_id'; const blank = document.createElement('option'); blank.value = ''; blank.textContent = '未分类'; category.append(blank); state.categories.forEach(item => { const option = document.createElement('option'); option.value = item.id; option.textContent = item.name; category.append(option); }); category.value = product.category_id || ''; categoryLabel.append(category); form.append(categoryLabel); fields.category_id = category;
@@ -182,7 +182,7 @@
         else if (field.type === 'choice' && Array.isArray(field.options)) { input = document.createElement('select'); field.options.forEach(([value, text]) => { const option = document.createElement('option'); option.value = value; option.textContent = text; input.append(option); }); }
         else if (field.type === 'boolean') { input = document.createElement('select'); [['false', '关闭（正式环境）'], ['true', '开启（沙盒环境）']].forEach(([value, text]) => { const option = document.createElement('option'); option.value = value; option.textContent = text; input.append(option); }); input.value = 'false'; }
         else if (isPem) { input = document.createElement('textarea'); input.rows = 5; input.spellcheck = false; input.placeholder = field.secret && field.configured ? '已保存，留空表示保留原值' : (field.help || ''); }
-        else { input = document.createElement('input'); input.type = field.secret ? 'password' : (['number', 'rate'].includes(field.type) ? 'number' : 'text'); input.placeholder = field.secret && field.configured ? '已保存，留空表示保留原值' : (field.help || ''); }
+        else { input = document.createElement('input'); input.type = field.secret ? 'password' : (['number', 'rate'].includes(field.type) ? 'number' : 'text'); input.placeholder = field.secret && field.configured ? '已保存，留空表示保留原值' : (field.default ? '留空即使用官方默认地址' : (field.placeholder ? `例如 ${field.placeholder}` : (field.help || ''))); if (field.type === 'url' || field.type === 'epay_url') { input.type = 'url'; input.inputMode = 'url'; } }
         if (input.tagName !== 'DIV') { input.name = field.key; input.autocomplete = field.secret ? 'new-password' : 'off'; }
         if (!field.secret && field.value != null && field.type !== 'multi') input.value = field.type === 'boolean' ? (field.value || 'false') : (field.value || (field.type === 'choice' && field.options ? field.options[0][0] : ''));
         if (input.type === 'number') input.step = 'any';
@@ -190,10 +190,28 @@
         input.required = false;
         label.append(input);
         if (field.help) { const help = document.createElement('small'); help.className = 'field-help'; help.textContent = field.help; label.append(help); }
+        if (field.default) { const eff = document.createElement('small'); eff.className = 'field-help effective'; eff.textContent = field.value ? `当前使用自定义地址：${field.value}` : `当前使用官方默认：${field.default}`; label.append(eff); }
         const clear = document.createElement('label'); clear.className = 'check clear-secret';
         if (field.secret) { const checkbox = document.createElement('input'); checkbox.type = 'checkbox'; checkbox.name = `clear_${field.key}`; checkbox.disabled = !field.configured; const clearText = document.createElement('span'); clearText.textContent = '清除已保存秘密'; clear.append(checkbox, clearText); label.append(clear); checkbox.addEventListener('change', () => { input.disabled = checkbox.checked; if (checkbox.checked) input.value = ''; }); fieldEls.set(field.key, { field, input, checkbox }); } else fieldEls.set(field.key, { field, input, checkbox: null });
         form.append(label);
       });
+      if ((channel.callbacks || []).length) {
+        const box = document.createElement('div'); box.className = 'callback-box';
+        const cap = document.createElement('span'); cap.className = 'field-label'; cap.textContent = '回调 / 通知地址（按站点地址自动生成，无需填写）'; box.append(cap);
+        if (data.callback_warning) { const w = document.createElement('small'); w.className = 'field-help warn'; w.textContent = data.callback_warning; box.append(w); }
+        channel.callbacks.forEach(cb => {
+          const row = document.createElement('div'); row.className = 'callback-row';
+          const name = document.createElement('small'); name.className = 'callback-label'; name.textContent = cb.label;
+          const line = document.createElement('div'); line.className = 'callback-line';
+          const out = document.createElement('code'); out.className = 'callback-url'; out.textContent = cb.url; out.tabIndex = 0; out.setAttribute('aria-label', cb.label);
+          const copy = document.createElement('button'); copy.type = 'button'; copy.className = 'button ghost copy-btn'; copy.textContent = '复制';
+          copy.onclick = async () => { try { await navigator.clipboard.writeText(cb.url); toast('已复制：' + cb.label); } catch (_) { const r = document.createRange(); r.selectNodeContents(out); const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r); toast('已选中地址，请长按复制'); } };
+          line.append(out, copy); row.append(name, line);
+          if (cb.help) { const h = document.createElement('small'); h.className = 'field-help'; h.textContent = cb.help; row.append(h); }
+          box.append(row);
+        });
+        form.append(box);
+      }
       const enabledLabel = document.createElement('label'); enabledLabel.className = 'check payment-enabled'; const enabled = document.createElement('input'); enabled.type = 'checkbox'; enabled.checked = channel.enabled === true; const enabledText = document.createElement('span'); enabledText.textContent = '启用此支付渠道'; enabledLabel.append(enabled, enabledText); form.append(enabledLabel);
       const feedback = document.createElement('div'); feedback.className = 'form-error'; feedback.hidden = true;
       const save = document.createElement('button'); save.type = 'submit'; save.className = 'button'; save.textContent = '保存渠道设置'; form.append(feedback, save);
@@ -269,7 +287,7 @@
   async function settings() {
     const content = shell('设置与密钥', 'CONFIGURATION'); const data = await api('/api/admin/settings'); const panel = document.createElement('div'); panel.className = 'panel'; const title = document.createElement('h2'); title.textContent = '商店信息'; const form = document.createElement('form'); form.className = 'form'; const name = document.createElement('input'); name.name = 'name'; name.value = data.shop?.name || ''; const tagline = document.createElement('input'); tagline.name = 'tagline'; tagline.value = data.shop?.tagline || ''; const button = document.createElement('button'); button.className = 'button'; button.textContent = '保存商店信息'; form.append(name, tagline, button); form.onsubmit = async event => { event.preventDefault(); try { await api('/api/admin/settings', { method: 'PUT', body: JSON.stringify({ name: name.value, tagline: tagline.value }) }); toast('设置已保存'); } catch (error) { toast(error.message); } }; panel.append(title, form);
     const paymentTitle = document.createElement('h2'); paymentTitle.textContent = '支付渠道管理'; panel.append(paymentTitle);
-    const paymentIntro = document.createElement('p'); paymentIntro.className = 'notice'; paymentIntro.textContent = '后台保存立即生效，无需修改 .env 或重启。配置渠道需要对应商户资料；上线前请完成支付联调。本页不提供测试支付，也不会调用外部支付。未配置完整的渠道不能启用。'; panel.append(paymentIntro);
+    const paymentIntro = document.createElement('p'); paymentIntro.className = 'notice'; paymentIntro.textContent = '后台保存立即生效，无需修改 .env 或重启。支付宝、微信支付、PayPal 的官方接口地址已内置（正式/沙箱按开关自动切换），只需填写商户资料；所有回调与通知地址按站点地址自动生成，复制到支付平台即可。易支付、BEpusdt 各家地址不同，需要填写网关地址。未配置完整的渠道不能启用。'; panel.append(paymentIntro);
     const paymentList = document.createElement('div'); paymentList.className = 'payment-list'; panel.append(paymentList);
     try { await renderPaymentSettings(paymentList); } catch (error) { const errorBox = document.createElement('p'); errorBox.className = 'form-error'; errorBox.textContent = `支付配置加载失败：${error.message}`; paymentList.append(errorBox); }
     const notificationTitle = document.createElement('h2'); notificationTitle.textContent = '邮件与 Telegram 通知';

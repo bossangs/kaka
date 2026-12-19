@@ -98,7 +98,7 @@ class Runtime:
                 pass  # table not created yet (very first start)
             return found
         def product_views(rows):
-            from . import images
+            from . import images, richtext
             rows = list(rows)
             counts = card_stock(row['id'] for row in rows if row['delivery_type'] == 'auto')
             sourced = upstream_ids(row['id'] for row in rows if row['delivery_type'] == 'manual')
@@ -113,6 +113,12 @@ class Runtime:
                 name = value.get('image') or ''
                 value['image'] = images.public_path(name)
                 value['image_url'] = images.absolute_url(app, name)
+                # description: stored form is cleaned HTML (or legacy plain text). Public fields:
+                # description = plain text (line breaks kept), description_html = cleaned HTML, summary = one-liner.
+                stored = value.get('description') or ''
+                value['description_html'] = richtext.to_html(stored)
+                value['description'] = richtext.to_text(stored)
+                value['summary'] = richtext.summary(stored)
                 out.append(value)
             return out
         def product_view(row): return product_views([row])[0]

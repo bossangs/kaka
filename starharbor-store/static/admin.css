@@ -179,3 +179,15 @@ dialog::backdrop{background:#071a3175}
 .form-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 14px}
 .button.danger,.ghost.danger{color:var(--danger)}
 @media(max-width:760px){.form-grid{grid-template-columns:minmax(0,1fr)}.filters{width:100%}.filters .filter-input{flex:1 1 140px;width:auto}.clip{max-width:100%;white-space:normal;overflow-wrap:anywhere}}
+
+/* payment callbacks (read-only, copyable) */
+.callback-box{display:grid;gap:8px;padding:10px 12px;border:1px dashed var(--line);border-radius:12px;background:#fafaf7;min-width:0}
+.callback-row{display:grid;gap:4px;min-width:0}
+.callback-label{font-size:12px;color:var(--muted)}
+.callback-line{display:flex;gap:6px;min-width:0;align-items:flex-start}
+.callback-url{flex:1;min-width:0;display:block;padding:8px 10px;border:1px solid var(--line);border-radius:10px;background:#fff;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.5;word-break:break-all;user-select:all;-webkit-user-select:all}
+.callback-line .copy-btn{flex:none;padding:6px 12px;white-space:nowrap}
+.field-help.warn{color:#b45309}
+.field-help.effective{color:#0f766e}
+.form .checks input[type=checkbox],.form .check input[type=checkbox]{width:18px;height:18px;min-height:0;padding:0;flex:0 0 auto}
+.checks label{white-space:nowrap}

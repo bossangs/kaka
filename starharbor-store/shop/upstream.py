@@ -25,7 +25,7 @@ from urllib.parse import urlencode, urlsplit
 
 from flask import g, request
 
-from . import images, netguard
+from . import images, netguard, richtext
 from .common import APIError, number, text, utc
 from .supply import dujiao_sign, php_sign
 
@@ -44,10 +44,23 @@ def ensure_columns(conn):
     columns = {row[1] for row in conn.execute("PRAGMA table_info(upstream_products)")}
     if columns and "remote_image" not in columns:
         conn.execute("ALTER TABLE upstream_products ADD COLUMN remote_image TEXT NOT NULL DEFAULT ''")
+    # description sync bookkeeping: remote_desc_hash = sha256 of the raw upstream description last applied
+    # ('' = never / incomplete, retry); desc_hash = sha256 of products.description as written by the import.
+    # A local description whose hash differs from desc_hash was edited by an admin and is never overwritten.
+    if columns and "remote_desc_hash" not in columns:
+        conn.execute("ALTER TABLE upstream_products ADD COLUMN remote_desc_hash TEXT NOT NULL DEFAULT ''")
+    if columns and "desc_hash" not in columns:
+        conn.execute("ALTER TABLE upstream_products ADD COLUMN desc_hash TEXT NOT NULL DEFAULT ''")
+
+
+def scrubber_for(base_url, site_name=""):
+    host = (urlsplit(base_url).hostname or "").lower()
+    return richtext.Scrubber([host] if host else [], [site_name] if site_name else [], emails=True)
 
 
 def clean_description(value, base_url):
-    """Plain text for buyers: strip HTML (remote <img> are dropped, never hot-linked) and every mention of
+    """Legacy plain-text cleaner (kept to recognise descriptions imported before rich text was supported).
+    Plain text for buyers: strip HTML (remote <img> are dropped, never hot-linked) and every mention of
     the upstream host, so the supplier cannot be identified from the product page."""
     if isinstance(value, dict): value = value.get("zh-CN") or value.get("zh") or next(iter(value.values()), "")
     value = str(value or "")
@@ -121,6 +134,9 @@ class Adapter:
 
     def ping(self): raise NotImplementedError
     def list_products(self): raise NotImplementedError
+    def describe(self, item):
+        """Full description from the single-item endpoint (only used when the listing returned none)."""
+        return ""
     def buy(self, remote_id, quantity, request_no): raise NotImplementedError
     def query(self, remote_order_no, request_no): raise UpstreamError("该协议不支持查单", "unsupported")
 
@@ -157,7 +173,7 @@ class StarharborAdapter(Adapter):
 
     def list_products(self):
         d = self._signed("GET", "/api/v1/products")
-        return [{"id": str(p["id"]), "name": p.get("name", ""), "description": p.get("description", ""),
+        return [{"id": str(p["id"]), "name": p.get("name", ""), "description": p.get("description_html") or p.get("description", ""), "description_alt": p.get("description", ""),
                  "cost_cents": int(p.get("supply_price_cents", p.get("price_cents", 0))), "stock": _stock(p.get("stock")), "category": str(p.get("category_id") or ""),
                  "image": self.img(p.get("image_url") or p.get("image"))}
                 for p in d.get("items", []) if isinstance(p, dict) and "id" in p]
@@ -203,9 +219,13 @@ class AcgFakaAdapter(Adapter):
                 code = item.get("code")
                 if not code: continue
                 cost = _cents(item.get("user_price", item.get("price")))
-                out.append({"id": str(code), "name": item.get("name", ""), "description": item.get("description", ""), "cost_cents": cost,
+                out.append({"id": str(code), "name": item.get("name", ""), "description": item.get("description") or "", "description_alt": item.get("description") or "", "cost_cents": cost,
                             "stock": _stock(item.get("stock")), "category": group.get("name", ""), "image": self.img(item.get("cover"))})
         return out
+
+    def describe(self, item):
+        d = self.post("/shared/commodity/item", {"code": item["id"]}) or {}
+        return d.get("description") or "" if isinstance(d, dict) else ""
 
     def _parse(self, d, trade_no):
         secret_text = d.get("secret") or ""
@@ -257,10 +277,15 @@ class McyAdapter(Adapter):
             skus = item.get("sku") or []
             for sku in skus:
                 name = item.get("name", "") + ("" if len(skus) == 1 else " · " + str(sku.get("name", "")))
-                out.append({"id": str(sku.get("id")), "name": name, "description": item.get("introduce", ""), "cost_cents": _cents(sku.get("stock_price")),
+                out.append({"id": str(sku.get("id")), "item_id": str(item.get("id") or ""), "name": name, "description": item.get("introduce") or "", "description_alt": item.get("introduce") or "", "cost_cents": _cents(sku.get("stock_price")),
                             "stock": _stock(sku.get("stock")), "category": (item.get("category") or {}).get("name", ""),
                             "image": self.img(sku.get("picture_url") or item.get("picture_url"))})
         return out
+
+    def describe(self, item):
+        if not item.get("item_id"): return ""
+        d = self.post("item", {"id": item["item_id"]}) or {}
+        return (d.get("introduce") or "") if isinstance(d, dict) else ""
 
     def buy(self, remote_id, quantity, request_no):
         trade_no = hashlib.md5(request_no.encode()).hexdigest()[:24]
@@ -301,17 +326,23 @@ class DujiaoAdapter(Adapter):
                 title = p.get("title")
                 if isinstance(title, dict): title = title.get("zh-CN") or next(iter(title.values()), "")
                 pics = [x for x in (p.get("images") or []) if isinstance(x, str) and x.strip()] if isinstance(p.get("images"), list) else []
-                desc = p.get("description")
-                if isinstance(desc, dict): desc = desc.get("zh-CN") or next(iter(desc.values()), "")
+                # content = rich-text detail (HTML from the admin RichEditor); description = short summary (often empty)
+                short = richtext.pick_lang(p.get("description"))
+                desc = richtext.pick_lang(p.get("content")) or short
                 for sku in p.get("skus") or [{"id": p.get("id"), "price_amount": p.get("price_amount"), "stock_quantity": p.get("stock_quantity"), "is_active": p.get("is_active", True)}]:
                     if not sku.get("is_active", True): continue
-                    out.append({"id": str(sku.get("id")), "name": str(title or "") + ("" if len(p.get("skus") or []) <= 1 else " · " + str(sku.get("sku_code", ""))),
-                                "description": str(desc or ""), "cost_cents": _cents(sku.get("price_amount")),
+                    out.append({"id": str(sku.get("id")), "product_id": str(p.get("id") or ""), "name": str(title or "") + ("" if len(p.get("skus") or []) <= 1 else " · " + str(sku.get("sku_code", ""))),
+                                "description": str(desc or ""), "description_alt": str(short or ""), "cost_cents": _cents(sku.get("price_amount")),
                                 "stock": _stock(sku.get("stock_quantity")), "category": str(p.get("category_id") or ""), "image": self.img(pics[0]) if pics else ""})
             total = d.get("total") or 0
             if page * 50 >= total or not d.get("items"): break
             page += 1
         return out
+
+    def describe(self, item):
+        if not item.get("product_id"): return ""
+        p = self.req("GET", "/products/" + item["product_id"]).get("product") or {}
+        return richtext.pick_lang(p.get("content")) or richtext.pick_lang(p.get("description"))
 
     def _order(self, oid):
         d = self.req("GET", "/orders/" + str(oid))
@@ -487,6 +518,86 @@ def register(app, services):
         result["errors"] = errors
         return result
 
+    # ----- descriptions (rich text, pictures stored locally) -----
+    def build_description(site, raw, deadline=None):
+        """Clean an upstream description into the stored form. Returns (stored, complete); complete=False when a
+        picture could not be fetched because the time budget ran out (the next sync retries)."""
+        state = {"complete": True, "cache": {}}
+
+        def hook(src):
+            url = images.resolve(site["base_url"], src)
+            if not url or url.lower().split("?")[0].endswith("/favicon.ico"): return ""  # acg-faka placeholder
+            if url in state["cache"]: return state["cache"][url]
+            if deadline is not None and time.monotonic() >= deadline:
+                state["complete"] = False; return ""
+            name = images.fetch_and_store(app, url, _image_http)
+            state["cache"][url] = images.public_path(name) if name else ""
+            return state["cache"][url]
+        stored = richtext.sanitize(raw, image_hook=hook, scrub=scrubber_for(site["base_url"], site["name"]))
+        return stored, state["complete"]
+
+    def drop_images(conn, names):
+        for name in names: images.delete_if_unused(app, conn, name)
+
+    def description_due(site, link, local, item):
+        """Should the upstream description replace the local one? Never when an admin edited it."""
+        local = local or ""
+        rhash = richtext.digest(item.get("description") or "")
+        if link["desc_hash"]:
+            if richtext.digest(local) != link["desc_hash"]: return False  # admin edited it since the import
+            return link["remote_desc_hash"] != rhash
+        if not local.strip(): return True
+        legacy = {clean_description(item.get(k) or "", site["base_url"])[:10000] for k in ("description", "description_alt")}
+        return local in legacy  # imported by an older version and never edited
+
+    def sync_descriptions(site, remote, deadline=None, fetch_detail=False):
+        """Refresh imported descriptions from an upstream listing ({remote_id: item}). Returns counters."""
+        result = {"updated": 0, "skipped_edited": 0, "unchanged": 0, "empty": 0, "incomplete": 0}
+        adapter = adapter_for(site) if fetch_detail else None
+        links = db().execute("SELECT u.*,p.description local FROM upstream_products u JOIN products p ON p.id=u.product_id WHERE u.site_id=? ORDER BY u.product_id", (site["id"],)).fetchall()
+        for link in links:
+            item = remote.get(link["remote_id"])
+            if item is None: continue
+            if not (item.get("description") or "").strip() and adapter is not None:
+                try: item = dict(item, description=adapter.describe(item) or "")
+                except UpstreamError: pass
+            if not description_due(site, link, link["local"], item):
+                if link["desc_hash"] and richtext.digest(link["local"] or "") != link["desc_hash"]: result["skipped_edited"] += 1
+                elif link["desc_hash"] or (link["local"] or "").strip(): result["unchanged"] += 1
+                continue
+            if deadline is not None and time.monotonic() >= deadline:
+                result["incomplete"] += 1; continue
+            raw = item.get("description") or ""
+            stored, complete = build_description(site, raw, deadline)
+            with transaction() as conn:
+                now = conn.execute("SELECT description FROM products WHERE id=?", (link["product_id"],)).fetchone()
+                if now is None or (now["description"] or "") != (link["local"] or ""):  # changed meanwhile: keep it
+                    drop_images(conn, richtext.local_images(stored)); continue
+                conn.execute("UPDATE products SET description=? WHERE id=?", (stored, link["product_id"]))
+                conn.execute("UPDATE upstream_products SET remote_desc_hash=?,desc_hash=? WHERE product_id=?",
+                             (richtext.digest(raw) if complete else "", richtext.digest(stored), link["product_id"]))
+                drop_images(conn, [n for n in richtext.local_images(link["local"]) if n not in richtext.local_images(stored)])
+            if not complete: result["incomplete"] += 1
+            if stored: result["updated"] += 1
+            else: result["empty"] += 1
+        return result
+
+    def fill_descriptions(site_id=None, deadline=None):
+        """Admin 「同步描述」 / flask fill-upstream-descriptions: re-read every site's listing and refresh
+        descriptions that are empty or still exactly as imported (single-item endpoint used when the listing has none)."""
+        sql, args = "SELECT * FROM upstream_sites", []
+        if site_id: sql += " WHERE id=?"; args.append(site_id)
+        total = {"updated": 0, "skipped_edited": 0, "unchanged": 0, "empty": 0, "incomplete": 0, "errors": []}
+        for site in db().execute(sql, args).fetchall():
+            if not db().execute("SELECT 1 FROM upstream_products WHERE site_id=? LIMIT 1", (site["id"],)).fetchone(): continue
+            try:
+                remote = {p["id"]: p for p in adapter_for(site).list_products()}
+                part = sync_descriptions(site, remote, deadline, fetch_detail=True)
+            except UpstreamError as exc:
+                total["errors"].append(f"{site['name']}：{exc.message}"); continue
+            for k, v in part.items(): total[k] += v
+        return total
+
     def sync_site(site_id):
         site = db().execute("SELECT * FROM upstream_sites WHERE id=?", (site_id,)).fetchone()
         if not site: raise APIError("上游站点不存在", 404)
@@ -514,11 +625,20 @@ def register(app, services):
         if remote is not None:
             try: download_missing(site_id, deadline=time.monotonic() + image_budget)
             except Exception: log.exception("upstream_image_fill")
+            try: sync_descriptions(site, remote, deadline=time.monotonic() + image_budget)
+            except Exception: log.exception("upstream_description_sync")
             poll_waiting(site_id)
         if error: raise APIError("同步失败：" + error, 502)
         return changed
 
-    ns.update(upstream_run_job=run_job, upstream_sync_site=sync_site, upstream_poll_waiting=poll_waiting, upstream_fill_images=fill_images)
+    ns.update(upstream_run_job=run_job, upstream_sync_site=sync_site, upstream_poll_waiting=poll_waiting, upstream_fill_images=fill_images,
+              upstream_fill_descriptions=fill_descriptions)
+
+    @app.cli.command("fill-upstream-descriptions")
+    def fill_upstream_descriptions_cli():
+        """Import full (rich-text) descriptions for imported upstream products that are empty or unedited (no time limit)."""
+        import click
+        click.echo(json.dumps(fill_descriptions(), ensure_ascii=False))
 
     @app.cli.command("fill-upstream-images")
     def fill_upstream_images_cli():
@@ -639,22 +759,35 @@ def register(app, services):
         try: remote = {p["id"]: p for p in adapter_for(site).list_products()}
         except UpstreamError as exc: fail("拉取上游商品失败：" + exc.message, 502)
         from . import slugs
-        created = []
-        with transaction() as conn:
+        created, prepared = [], {}
+        deadline = time.monotonic() + image_budget
+        existing = {r["remote_id"] for r in db().execute("SELECT remote_id FROM upstream_products WHERE site_id=?", (sid,))}
+        for rid in wanted:  # pictures are downloaded before the write transaction
+            item = remote.get(str(rid))
+            if item is None or item["id"] in existing or item["id"] in prepared or item["cost_cents"] is None: continue
+            prepared[item["id"]] = build_description(site, item.get("description") or "", deadline)
+        try:
+          with transaction() as conn:
             for rid in wanted:
                 item = remote.get(str(rid))
                 if item is None: fail(f"上游商品 {rid} 不存在")
                 if conn.execute("SELECT 1 FROM upstream_products WHERE site_id=? AND remote_id=?", (sid, item["id"])).fetchone(): continue
                 if item["cost_cents"] is None: fail(f"上游商品 {item['name']} 没有可用的拿货价")
                 price = price_with_markup(item["cost_cents"], markup_type, markup_value)
+                description, complete = prepared.get(item["id"]) or build_description(site, item.get("description") or "", time.monotonic())
                 # badge stays empty: buyers must not be able to tell the item is resold from another site
                 pid = conn.execute("INSERT INTO products(name,description,price_cents,delivery_type,category_id,stock,accent,badge,active,slug,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                                   (item["name"][:120] or f"商品 {item['id']}", clean_description(item["description"], site["base_url"])[:10000], price, "manual", category_id, item["stock"] or 0, "#d7f5ea", "", 1, slugs.placeholder(), utc())).lastrowid
+                                   (item["name"][:120] or f"商品 {item['id']}", description, price, "manual", category_id, item["stock"] or 0, "#d7f5ea", "", 1, slugs.placeholder(), utc())).lastrowid
                 slugs.assign(conn, "product", pid, "", item["name"])
                 conn.execute("DELETE FROM slug_redirects WHERE entity='product' AND target_id=?", (pid,))
-                conn.execute("INSERT INTO upstream_products(product_id,site_id,remote_id,remote_name,cost_cents,remote_stock,markup_type,markup_value,remote_image,synced_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                             (pid, sid, item["id"], item["name"], item["cost_cents"], item["stock"], markup_type, markup_value, item.get("image") or "", utc()))
+                conn.execute("INSERT INTO upstream_products(product_id,site_id,remote_id,remote_name,cost_cents,remote_stock,markup_type,markup_value,remote_image,synced_at,remote_desc_hash,desc_hash) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                             (pid, sid, item["id"], item["name"], item["cost_cents"], item["stock"], markup_type, markup_value, item.get("image") or "", utc(),
+                              richtext.digest(item.get("description") or "") if complete else "", richtext.digest(description)))
                 created.append(pid)
+        except Exception:
+            with transaction() as conn:  # nothing was written: remove the description pictures downloaded for it
+                drop_images(conn, [n for stored, _ in prepared.values() for n in richtext.local_images(stored)])
+            raise
         audit("upstream.import", f"{sid}:{len(created)}")
         pictures = {"filled": 0, "failed": 0, "remaining": 0}
         if created:  # outside the transaction; whatever is left over is picked up by the next sync
@@ -670,6 +803,16 @@ def register(app, services):
         if site_id is not None: site_or_404(number(site_id, 1))
         result = fill_images(site_id, deadline=time.monotonic() + 30)
         audit("upstream.fill_images", f"{site_id or 'all'}:{result['filled']}")
+        return success(**result)
+
+    @app.post("/api/admin/upstream/fill-descriptions")
+    def up_fill_descriptions():
+        require_admin(); ns["rate_limit"]("upstream-fill-descriptions", 20, 300)
+        data = request.get_json(silent=True) or {}
+        site_id = data.get("site_id") if isinstance(data, dict) else None
+        if site_id is not None: site_or_404(number(site_id, 1))
+        result = fill_descriptions(site_id, deadline=time.monotonic() + 40)
+        audit("upstream.fill_descriptions", f"{site_id or 'all'}:{result['updated']}")
         return success(**result)
 
     @app.post("/api/admin/upstream/sites/<int:sid>/sync")

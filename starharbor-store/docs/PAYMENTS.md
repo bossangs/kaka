@@ -63,7 +63,7 @@ PEM 可使用单引号包裹并用 `\n` 表示换行，例如 `ALIPAY_PRIVATE_KE
 
 微信金额 `amount.total` 原本就是「分」，不可再次乘 100；平台公钥应与当前微信支付通知签名对应，密钥轮换时由商户更新配置并重建容器。本项目不自动下载/更新平台证书。
 
-PayPal 沙箱必须同时设置 `PAYPAL_SANDBOX=true` 和 `PAYPAL_API_BASE=https://api-m.sandbox.paypal.com`，使用沙箱凭据与沙箱 Webhook ID。正式环境两者分别设 false 和 `https://api-m.paypal.com`。Webhook 订阅 `PAYMENT.CAPTURE.COMPLETED`；配置该 Webhook 时记下 ID 填回 `.env`。汇率 `PAYPAL_CNY_PER_USD` 是商户人工配置的固定报价，不是实时汇率，金额按 USD 两位小数计算并保存在支付单，回调按支付单金额核对，不拿当前汇率重算。
+官方接口地址已内置，无需填写：支付宝正式 `https://openapi.alipay.com/gateway.do` / 新版沙箱 `https://openapi-sandbox.dl.alipaydev.com/gateway.do`（`ALIPAY_SANDBOX` 开关切换），微信支付 `https://api.mch.weixin.qq.com`（自动拼接 `/v3/pay/transactions/native`），PayPal 正式 `https://api-m.paypal.com` / 沙盒 `https://api-m.sandbox.paypal.com`（`PAYPAL_SANDBOX` 开关切换）。`ALIPAY_ENDPOINT`、`WECHAT_ENDPOINT`、`PAYPAL_API_BASE` 仅作可选覆盖（仍只允许官方域名，且须与沙箱开关一致）。所有 notify_url / return_url / Webhook 地址由 `PUBLIC_BASE_URL` 自动生成，后台支付页只读显示并可一键复制。易支付、BEpusdt 各家地址不同，仍需填写网关地址。PayPal 沙箱使用沙箱凭据与沙箱 Webhook ID。Webhook 订阅 `PAYMENT.CAPTURE.COMPLETED`；配置该 Webhook 时记下 ID 填回 `.env`。汇率 `PAYPAL_CNY_PER_USD` 是商户人工配置的固定报价，不是实时汇率，金额按 USD 两位小数计算并保存在支付单，回调按支付单金额核对，不拿当前汇率重算。
 
 ## 无真实交易的验收路径
 

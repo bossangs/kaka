@@ -254,6 +254,12 @@ dialog>div:last-child,dialog>form:last-child{padding-bottom:calc(22px + env(safe
 .detail-price{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin:6px 0 12px}
 .detail-price .price{font-size:30px}
 .detail-desc{white-space:pre-wrap;color:#33465d;line-height:1.75;margin:0 0 16px;overflow-wrap:anywhere}
+.detail-desc.rich{white-space:normal;max-width:100%;min-width:0}
+.rich>*:first-child{margin-top:0}.rich p{margin:0 0 .7em}.rich h2,.rich h3,.rich h4{margin:1em 0 .5em;line-height:1.35;color:var(--ink)}.rich h2{font-size:18px}.rich h3{font-size:16px}.rich h4{font-size:15px}
+.rich ul,.rich ol{padding-left:1.4em;margin:0 0 .7em}.rich blockquote{margin:0 0 .7em;padding:.4em .9em;border-left:3px solid var(--line);color:var(--muted)}
+.rich img{display:block;max-width:100%;height:auto;border-radius:10px;margin:.5em 0}
+.rich .rich-table{max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;margin:0 0 .7em}.rich table{border-collapse:collapse;min-width:100%;font-size:14px}.rich td,.rich th{border:1px solid var(--line);padding:6px 10px;text-align:left;vertical-align:top;min-width:4.5em}.rich th{white-space:nowrap}.rich th{background:#f6f2ea}
+.rich pre{white-space:pre-wrap;overflow-x:auto;background:#f6f2ea;padding:10px;border-radius:8px}.rich code{font-size:.92em}.rich a{color:inherit;text-decoration:underline}.rich hr{border:0;border-top:1px solid var(--line);margin:1em 0}
 .detail-facts{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:0 0 16px}
 .detail-facts div{padding:10px 12px;border-radius:12px;background:var(--sand);font-size:12.5px;color:var(--muted)}
 .detail-facts b{display:block;color:var(--ink);font-size:14px}

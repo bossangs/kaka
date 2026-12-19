@@ -14,7 +14,8 @@ SPECS = {
         ("ALIPAY_APP_ID","应用 ID",False,True,"string","支付宝开放平台应用 ID"),
         ("ALIPAY_PRIVATE_KEY","应用私钥",True,True,"pem_private","RSA 私钥，至少 2048 位"),
         ("ALIPAY_PUBLIC_KEY","支付宝公钥",True,True,"pem_public","RSA 公钥，至少 2048 位"),
-        ("ALIPAY_ENDPOINT","网关地址",False,True,"url","仅允许支付宝官方 HTTPS 网关"),]},
+        ("ALIPAY_SANDBOX","沙箱模式",False,False,"boolean","开启后自动使用支付宝新版沙箱网关"),
+        ("ALIPAY_ENDPOINT","网关地址（可选覆盖）",False,False,"url","留空自动使用官方网关：正式 https://openapi.alipay.com/gateway.do，沙箱 https://openapi-sandbox.dl.alipaydev.com/gateway.do"),]},
     "wechat": {"name":"微信支付", "fields":[
         ("WECHAT_APPID","AppID",False,True,"string","微信公众平台或开放平台 AppID"),
         ("WECHAT_MCHID","商户号",False,True,"string","微信支付商户号"),
@@ -22,24 +23,87 @@ SPECS = {
         ("WECHAT_PRIVATE_KEY","商户私钥",True,True,"pem_private","RSA 私钥，至少 2048 位"),
         ("WECHAT_API_V3_KEY","API v3 密钥",True,True,"v3_key","必须恰好 32 字节"),
         ("WECHAT_PLATFORM_PUBLIC_KEY","平台公钥",True,True,"pem_public","RSA 公钥，至少 2048 位"),
-        ("WECHAT_ENDPOINT","API 地址",False,True,"url","仅允许微信官方 HTTPS API"),]},
+        ("WECHAT_ENDPOINT","API 地址（可选覆盖）",False,False,"url","留空自动使用官方地址 https://api.mch.weixin.qq.com（备用域名 api2.mch.weixin.qq.com）"),]},
     "paypal": {"name":"PayPal", "fields":[
         ("PAYPAL_CLIENT_ID","Client ID",True,True,"string","PayPal 应用 Client ID"),
         ("PAYPAL_CLIENT_SECRET","Client Secret",True,True,"string","PayPal 应用密钥"),
         ("PAYPAL_WEBHOOK_ID","Webhook ID",True,True,"string","PayPal Webhook ID"),
-        ("PAYPAL_API_BASE","API 地址",False,True,"url","仅允许 PayPal 官方 HTTPS API"),
         ("PAYPAL_CNY_PER_USD","人民币兑美元汇率",False,True,"rate","必须为正的有限十进制数"),
-        ("PAYPAL_SANDBOX","沙盒模式",False,False,"boolean","启用 PayPal 沙盒 API"),]},
+        ("PAYPAL_SANDBOX","沙盒模式",False,False,"boolean","开启后自动使用 PayPal 沙盒 API"),
+        ("PAYPAL_API_BASE","API 地址（可选覆盖）",False,False,"url","留空按沙盒开关自动选择：正式 https://api-m.paypal.com，沙盒 https://api-m.sandbox.paypal.com"),]},
     "bepusdt": {"name":"USDT · TRC20", "fields":[
-        ("BEPUSDT_API_URL","API 地址",False,True,"url","HTTPS 网关；拒绝私网、本机和重定向"),
+        ("BEPUSDT_API_URL","API 地址",False,True,"url","各家部署地址不同，无法预填：填写你自己部署或服务商提供的 BEpusdt 地址（HTTPS，拒绝私网、本机和重定向）"),
         ("BEPUSDT_API_TOKEN","API Token",True,True,"string","BEpusdt API Token"),]},
     "epay": {"name":"易支付 EPay", "fields":[
-        ("EPAY_GATEWAY","网关地址",False,True,"epay_url","易支付站点根地址，如 https://pay.example.com（自动拼接 submit.php / mapi.php）"),
+        ("EPAY_GATEWAY","网关地址",False,True,"epay_url","各家易支付地址不同，无法预填：填写服务商提供的站点根地址，如 https://pay.example.com（自动拼接 submit.php / mapi.php）"),
         ("EPAY_PID","商户 ID",False,True,"string","易支付商户号 pid"),
         ("EPAY_KEY","商户密钥",True,True,"string","易支付商户密钥（MD5 签名用）"),
         ("EPAY_TYPES","启用的子方式",False,True,"multi","勾选要在结账页展示的支付方式"),
         ("EPAY_MODE","下单方式",False,False,"choice","submit=跳转收银台（默认）；mapi=服务端下单并展示二维码"),]},
 }
+# Official fixed endpoints (verified against the vendors' docs, 2026-12):
+#   Alipay  https://opendocs.alipay.com/support/01rawv  (正式 / 新版沙箱网关)
+#   WeChat  https://pay.weixin.qq.com/doc/v3/merchant/4012791877  (Native 下单 POST /v3/pay/transactions/native，主/备域名)
+#   PayPal  https://developer.paypal.com/api/rest/requests  (live / sandbox base URL)
+ALIPAY_GATEWAY = "https://openapi.alipay.com/gateway.do"
+ALIPAY_SANDBOX_GATEWAY = "https://openapi-sandbox.dl.alipaydev.com/gateway.do"
+WECHAT_API = "https://api.mch.weixin.qq.com"
+WECHAT_NATIVE_PATH = "/v3/pay/transactions/native"
+PAYPAL_API = "https://api-m.paypal.com"
+PAYPAL_SANDBOX_API = "https://api-m.sandbox.paypal.com"
+PLACEHOLDERS = {"BEPUSDT_API_URL": "https://usdt.example.com", "EPAY_GATEWAY": "https://pay.example.com"}
+
+
+def _truthy(value): return str(value or "").strip().lower() == "true"
+
+
+def default_endpoint(key, values=None, provider=None):
+    """Official default for an endpoint field, given the provider's other values ({(provider,key): value})."""
+    values = values or {}
+    if key == "ALIPAY_ENDPOINT": return ALIPAY_SANDBOX_GATEWAY if _truthy(values.get(("alipay", "ALIPAY_SANDBOX"))) else ALIPAY_GATEWAY
+    if key == "WECHAT_ENDPOINT": return WECHAT_API
+    if key == "PAYPAL_API_BASE": return PAYPAL_SANDBOX_API if _truthy(values.get(("paypal", "PAYPAL_SANDBOX"))) else PAYPAL_API
+    return ""
+
+
+def alipay_gateway(override, sandbox):
+    """Effective Alipay gateway: the override (a bare host gets /gateway.do), else the official one for the mode."""
+    from urllib.parse import urlsplit
+    url = (override or "").strip().rstrip("/")
+    if not url: return ALIPAY_SANDBOX_GATEWAY if sandbox else ALIPAY_GATEWAY
+    return url + "/gateway.do" if urlsplit(url).path in ("", "/") else url
+
+
+def wechat_native_url(override):
+    """Effective WeChat Pay Native URL: origin of the override (or the official API) + /v3/pay/transactions/native."""
+    from urllib.parse import urlsplit
+    url = (override or "").strip() or WECHAT_API
+    p = urlsplit(url)
+    return f"{p.scheme}://{p.netloc}{WECHAT_NATIVE_PATH}"
+
+
+def paypal_api(override, sandbox):
+    url = (override or "").strip().rstrip("/")
+    return url or (PAYPAL_SANDBOX_API if sandbox else PAYPAL_API)
+
+
+def callbacks(provider, base):
+    """Notify / return / webhook addresses generated from the public site address (read-only in the admin)."""
+    base = str(base or "").rstrip("/")
+    ret = base + "/?payment_no={支付单号}"
+    return {
+        "alipay": [{"label": "异步通知地址 notify_url", "url": base + "/api/payments/notify/alipay", "help": "下单时自动携带，无需在支付宝后台填写"}],
+        "wechat": [{"label": "支付结果通知 notify_url", "url": base + "/api/payments/notify/wechat", "help": "下单时自动携带，无需在商户平台填写"}],
+        "paypal": [{"label": "Webhook URL", "url": base + "/api/payments/notify/paypal", "help": "在 PayPal 开发者后台为应用添加 Webhook 时填写此地址（事件选 PAYMENT.CAPTURE.COMPLETED），再把生成的 Webhook ID 填到上方"},
+                   {"label": "返回地址 return_url", "url": ret, "help": "下单时自动携带"},
+                   {"label": "取消地址 cancel_url", "url": base + "/?payment_cancelled=1", "help": "下单时自动携带"}],
+        "bepusdt": [{"label": "异步通知 notify_url", "url": base + "/api/payments/notify/bepusdt", "help": "下单时自动携带"},
+                    {"label": "跳转地址 redirect_url", "url": ret, "help": "下单时自动携带"}],
+        "epay": [{"label": "异步通知 notify_url", "url": base + "/api/payments/notify/epay", "help": "下单时自动携带"},
+                 {"label": "同步跳转 return_url", "url": ret, "help": "下单时自动携带"}],
+    }.get(provider, [])
+
+
 FIELD_OPTIONS = {
     "EPAY_TYPES": [["alipay","支付宝"],["wxpay","微信支付"],["qqpay","QQ 钱包"],["bank","云闪付/网银"],["jdpay","京东支付"],["usdt","USDT"]],
     "EPAY_MODE": [["submit","跳转收银台 submit.php"],["mapi","接口下单 mapi.php"]],
@@ -97,7 +161,7 @@ def _endpoint(value, kind):
     if ip is not None and (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_unspecified):
         raise ValueError("端点禁止指向私网或本机")
     if ip is None and "." not in host: raise ValueError("端点主机名不合法")
-    allowed={"ALIPAY_ENDPOINT":{"openapi.alipay.com","openapi-sandbox.dl.alipaydev.com"},"WECHAT_ENDPOINT":{"api.mch.weixin.qq.com"},"PAYPAL_API_BASE":{"api-m.paypal.com","api-m.sandbox.paypal.com"}}
+    allowed={"ALIPAY_ENDPOINT":{"openapi.alipay.com","openapi-sandbox.dl.alipaydev.com"},"WECHAT_ENDPOINT":{"api.mch.weixin.qq.com","api2.mch.weixin.qq.com"},"PAYPAL_API_BASE":{"api-m.paypal.com","api-m.sandbox.paypal.com"}}
     if kind in allowed and host not in allowed[kind]: raise ValueError("端点不在供应商 allowlist")
     return value.rstrip("/")
 
@@ -164,15 +228,20 @@ def register(app, services):
     @app.get('/api/admin/payment-settings')
     def get_settings():
         require_admin(); vals=_raw_values(); channels=[]
+        base=str(app.config.get('PUBLIC_BASE_URL') or '').rstrip('/')
         for provider,spec in SPECS.items():
             ok,missing=configured(provider,vals); enabled=vals.get((provider,"__enabled"),"false").lower()=="true"
             fields=[]
             for key,label,secret,required,typ,help_text in spec["fields"]:
                 present=bool(vals.get((provider,key),"")); item={"key":key,"label":label,"secret":secret,"value":None if secret else vals.get((provider,key),""),"configured":present,"required":required,"type":typ,"help":help_text}
                 if key in FIELD_OPTIONS: item["options"]=FIELD_OPTIONS[key]
+                default=default_endpoint(key,vals)
+                if default: item["default"]=default; item["effective"]=item["value"] or default
+                if key in PLACEHOLDERS: item["placeholder"]=PLACEHOLDERS[key]
                 fields.append(item)
-            channels.append({"id":provider,"name":spec["name"],"enabled":enabled and ok,"configured":ok,"fields":fields})
-        return success(channels=channels)
+            channels.append({"id":provider,"name":spec["name"],"enabled":enabled and ok,"configured":ok,"fields":fields,"callbacks":callbacks(provider,base)})
+        warning='' if base.startswith('https://') else '站点公开地址（PUBLIC_BASE_URL）不是 HTTPS，支付平台通常拒绝向其发送回调；上线前请改为 HTTPS 域名。'
+        return success(channels=channels, public_base_url=base, callback_warning=warning)
     @app.put('/api/admin/payment-settings/<provider>')
     def put_settings(provider):
         require_admin()
@@ -202,6 +271,11 @@ def register(app, services):
                         continue
                     new[(provider,k)]=validate(k,v)
                 for k in clears: new.pop((provider,k),None)
+                if provider == "alipay" and new.get((provider,"ALIPAY_ENDPOINT")):
+                    from urllib.parse import urlsplit
+                    sandbox = new.get((provider,"ALIPAY_SANDBOX"),"false").lower()=="true"
+                    is_sandbox = "alipaydev" in (urlsplit(new[(provider,"ALIPAY_ENDPOINT")]).hostname or "")
+                    if sandbox != is_sandbox: fail('支付宝网关地址与沙箱模式不匹配（留空即可按开关自动选择）')
                 if provider == "paypal" and new.get((provider,"PAYPAL_API_BASE")):
                     from urllib.parse import urlsplit
                     sandbox = new.get((provider,"PAYPAL_SANDBOX"),"false").lower()=="true"

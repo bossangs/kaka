@@ -78,6 +78,7 @@ def save_bytes(app, data):
 def delete_if_unused(app, conn, name):
     if not name or not NAME_RE.fullmatch(name): return
     if conn.execute("SELECT 1 FROM products WHERE image=? LIMIT 1", (name,)).fetchone(): return
+    if conn.execute("SELECT 1 FROM products WHERE instr(description, ?) > 0 LIMIT 1", ("/uploads/" + name,)).fetchone(): return  # used in a rich-text description
     try: (upload_root(app) / name).unlink()
     except OSError: pass
 

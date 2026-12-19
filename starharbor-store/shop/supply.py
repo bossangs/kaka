@@ -24,6 +24,7 @@ from flask import Response, g, jsonify, request
 from werkzeug.security import generate_password_hash
 
 from .common import APIError, digest, number, text, utc
+from . import richtext
 
 PROTOCOLS = {"starharbor": "星屿原生 API", "acgfaka": "异次元 acg-faka 店铺共享", "mcy": "萌次元 mcy-shop OpenApi", "dujiao": "独角数卡 Dujiao-Next"}
 
@@ -90,7 +91,9 @@ def register(app, services):
         rows = db().execute(sql + " ORDER BY id", args).fetchall()
         overrides = {r["product_id"]: r for r in db().execute("SELECT * FROM reseller_prices WHERE api_key_id=?", (account["api_key_id"],))}
         out = []
+        base = app.config.get("PUBLIC_BASE_URL") or ""
         for value in ns["product_views"](rows):
+            value["description_html"] = richtext.absolutize(value.get("description_html") or "", base)  # this site's cleaned copy, absolute picture URLs
             o = overrides.get(value["id"])
             visible = (o["visible"] == 1) if o is not None else bool(account["all_products"])
             if not visible: continue
@@ -171,7 +174,9 @@ def register(app, services):
         if account is None:
             row = db().execute("SELECT * FROM products WHERE id=? AND active=1", (product_id,)).fetchone()
             if not row: fail("商品不存在", 404)
-            return success(product=ns["product_view"](row))
+            view = ns["product_view"](row)
+            view["description_html"] = richtext.absolutize(view.get("description_html") or "", app.config.get("PUBLIC_BASE_URL") or "")
+            return success(product=view)
         check_ip(account)
         return success(product=product_for(account, product_id))
 
@@ -227,8 +232,8 @@ def register(app, services):
         row = {"id": p["id"], "name": p["name"], "code": str(p["id"]), "price": yuan(p["retail_price_cents"]), "user_price": yuan(p["supply_price_cents"]),
                "factory_price": yuan(p["supply_price_cents"]), "stock": int(p["stock"]), "delivery_way": 0 if p["delivery_type"] == "auto" else 1,
                "draft_status": 0, "contact_type": 0, "password_status": 0, "minimum": 0, "maximum": 0, "seckill_status": 0,
-               "cover": p.get("image_url") or ""}
-        if detail: row.update(description=p["description"], config={}, widget=None)
+               "cover": p.get("image_url") or "", "description": p.get("description_html") or ""}
+        if detail: row.update(config={}, widget=None)
         return row
 
     def acg_items(account, form):
@@ -313,7 +318,7 @@ def register(app, services):
 
     def mcy_item(account, p):
         cats = {r["id"]: r["name"] for r in db().execute("SELECT id,name FROM categories")}
-        return {"id": p["id"], "name": p["name"], "introduce": p["description"], "picture_url": p.get("image_url") or "", "widget": "",
+        return {"id": p["id"], "name": p["name"], "introduce": p.get("description_html") or "", "picture_url": p.get("image_url") or "", "widget": "",
                 "category": {"name": cats.get(p["category_id"], "未分类")},
                 "sku": [{"id": p["id"], "name": "默认", "picture_url": p.get("image_url") or "", "stock_price": yuan(p["supply_price_cents"]), "stock": int(p["stock"])}]}
 
@@ -361,7 +366,7 @@ def register(app, services):
         return account, None
 
     def dj_product(p):
-        return {"id": p["id"], "title": p["name"], "description": p["description"], "content": p["description"], "price_amount": yuan(p["supply_price_cents"]),
+        return {"id": p["id"], "title": {"zh-CN": p["name"]}, "description": {"zh-CN": p.get("summary") or ""}, "content": {"zh-CN": p.get("description_html") or ""}, "price_amount": yuan(p["supply_price_cents"]),
                 "category_id": p["category_id"] or 0, "images": [p["image_url"]] if p.get("image_url") else [], "is_active": True, "stock_status": "in_stock" if p["stock"] > 0 else "out_of_stock",
                 "stock_quantity": int(p["stock"]), "fulfillment_type": "auto" if p["delivery_type"] == "auto" else "manual",
                 "skus": [{"id": p["id"], "sku_code": p.get("slug") or str(p["id"]), "price_amount": yuan(p["supply_price_cents"]), "stock_quantity": int(p["stock"]), "is_active": True, "spec_values": {}}]}
